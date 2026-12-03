@@ -4,6 +4,8 @@ import contextvars
 import logging
 from typing import TYPE_CHECKING, Any
 
+from ._transport import sending
+
 if TYPE_CHECKING:
     from ._client import Client
 
@@ -27,7 +29,8 @@ class LoggingHandler(logging.Handler):
     """Sends stdlib logging records to Tasalio as OTLP logs.
 
     A record at event_level or above that carries an exception (logger.exception) is also sent as an
-    error, with mechanism "logger".
+    error, with mechanism "logger". The default "logging" integration already sends every logger's records
+    at INFO and above; a record is sent once per client however many handlers see it.
     """
 
     def __init__(self, level: int = logging.NOTSET, client: Client | None = None, event_level: int = logging.ERROR) -> None:
@@ -36,7 +39,7 @@ class LoggingHandler(logging.Handler):
         self.event_level = event_level
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.name == "tasalio" or record.name.startswith("tasalio.") or _inside.get():
+        if record.name == "tasalio" or record.name.startswith("tasalio.") or _inside.get() or sending.get():
             return
         token = _inside.set(True)
         try:
@@ -45,8 +48,10 @@ class LoggingHandler(logging.Handler):
                 from . import get_client
 
                 client = get_client()
-            if client is None:
+            seen = record.__dict__.setdefault("_tasalio_sent", set())
+            if client is None or id(client) in seen:
                 return
+            seen.add(id(client))
             try:
                 message = record.getMessage()
             except Exception:

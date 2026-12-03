@@ -37,7 +37,7 @@ from ._scope import (
     parse_identity,
     parse_traceparent,
 )
-from ._transport import ERRORS, EVENTS, LOGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, Stream, otlp_attributes, sending, urllib_transport
+from ._transport import ERRORS, EVENTS, LOGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, HttpTransport, Stream, otlp_attributes, sending
 
 SPEC = "1.0.0"
 LEVELS = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "error": 17, "fatal": 21}
@@ -162,8 +162,8 @@ class Client:
         self._closed = False
         self._close_result: bool | None = None
         self._close_lock = threading.Lock()
-        self._sender_lock = threading.Lock()
-        self._wake = threading.Event()
+        self._sender_lock = threading.RLock()
+        self._wake: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._pid = os.getpid()
         self._said: dict[str, float] = {}
@@ -177,6 +177,7 @@ class Client:
         self._teardowns: list[Callable[[], None]] = []
         self.integrations: set[str] = set()
         self._otel_tracer: Any = None
+        self._log_handler: Any = None
         self._config_loaded = threading.Event()
         self._config_expires = 0.0
         self._next_report = 0.0
@@ -225,8 +226,8 @@ class Client:
             "telemetry.sdk.name": "tasalio-python", "telemetry.sdk.version": VERSION, "telemetry.sdk.language": "python",
         }
         self._dispatcher = Dispatcher(
-            opts.host, key, opts.transport or urllib_transport, self._say, opts.max_queue_size, opts.flush_at,
-            opts.request_timeout_ms / 1000, context, resource, self._wake.set,
+            opts.host, key, opts.transport or HttpTransport(opts.host, opts.ca_certs, self._say), self._say, opts.max_queue_size,
+            opts.flush_at, opts.request_timeout_ms / 1000, context, resource, self._notify,
         )
         self._targets = opts.trace_propagation_targets
         initial = opts.initial_scope or {}
@@ -243,6 +244,7 @@ class Client:
                 self._install(name, _hooks.BUILTIN[name])
         for integration in opts.integrations:
             self._install(getattr(integration, "name", None), getattr(integration, "setup", None))
+        _check_uwsgi(self._say)
         self._ensure_sender()
 
     def _apply_defaults(self, scope: Scope) -> None:
@@ -293,29 +295,40 @@ class Client:
 
     # sender
 
-    def _ensure_sender(self) -> None:
+    def _notify(self) -> None:
+        wake = self._wake
+        if wake is not None:
+            wake.set()
+
+    def _check_fork(self) -> None:
+        # Locks are made again on first use in the child, not in a fork hook: a gevent worker patches
+        # threading after the fork, and a native lock or Event there would block every greenlet.
         if os.getpid() != self._pid:
-            self._after_fork()
+            self._pid = os.getpid()
+            self._sender_lock = threading.RLock()
+            self._close_lock = threading.Lock()
+            self._wake = None
+            self._thread = None
+            if self._active:
+                self._dispatcher.reset()
+
+    def _ensure_sender(self) -> None:
+        self._check_fork()
         thread = self._thread
         if (thread is not None and thread.is_alive()) or self._closed or sys.is_finalizing():
             return
         with self._sender_lock:
             if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, name="tasalio-sender", daemon=True)
-                self._thread.start()
+                self._wake = self._wake or threading.Event()
+                thread = threading.Thread(target=self._run, args=(self._wake,), name="tasalio-sender", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError as error:
+                    self._say("debug", "sender", f"the sender could not start ({error}); what is queued goes at flush or close")
+                    return
+                self._thread = thread
 
-    def _after_fork(self) -> None:
-        self._pid = os.getpid()
-        self._sender_lock = threading.Lock()
-        self._close_lock = threading.Lock()
-        self._wake = threading.Event()
-        self._thread = None
-        if self._active:
-            self._dispatcher.wake = self._wake.set
-            self._dispatcher.reset()
-
-    def _run(self) -> None:
-        wake = self._wake
+    def _run(self, wake: threading.Event) -> None:
         while not self._closed:
             try:
                 if time.monotonic() >= self._config_expires:
@@ -504,8 +517,8 @@ class Client:
         scope.span_id = secrets.token_hex(8)
         return scope
 
-    def begin(self, headers: object, name: str, kind: int, attributes: dict[str, Any] | None = None,
-              request: dict[str, Any] | None = None, method: str | None = None) -> Unit:
+    def _begin(self, headers: object, name: str, kind: int, attributes: dict[str, Any] | None = None,
+               request: dict[str, Any] | None = None, method: str | None = None) -> Unit:
         """Start a unit of work (a request, job or task). Framework adapters call this; finish() ends it."""
         scope = self._fresh(headers)
         scope.request = request
@@ -513,7 +526,7 @@ class Client:
         scope.span_id = span.span_id
         return Unit(self, scope, span, method)
 
-    def request_info(self, method: str, url: str, headers: Mapping[str, str]) -> dict[str, Any]:
+    def _request_info(self, method: str, url: str, headers: Mapping[str, str]) -> dict[str, Any]:
         """The request block errors carry: no query, no cookies or auth headers unless send_default_pii."""
         private = ("cookie", "authorization", "set-cookie", "x-forwarded-for", "x-real-ip", "proxy-authorization")
         kept = {k: truncate(v, 1024) for k, v in list(headers.items())[:50]
@@ -684,6 +697,8 @@ class Client:
 
     def _capture(self, error: BaseException | None, message: str | None, context: object, level: object = None) -> str:
         if not self._active or self._closed or not self.products["errors"]:
+            if self._closed:
+                self._say("debug", "closed", "an error was captured after close() and dropped")
             return ""
         opts: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
         if error is not None:
@@ -890,8 +905,10 @@ class Client:
             self._say("warn", f"unserialisable:{category}", f"a {category} could not be serialised and was dropped: {error}")
             self._count("invalid", category)
             return False
+        self._check_fork()
+        queued = self._dispatcher.enqueue(stream, Entry(text, category))
         self._ensure_sender()
-        return self._dispatcher.enqueue(stream, Entry(text, category))
+        return queued
 
     # logs
 
@@ -1013,20 +1030,25 @@ class Client:
             return self._close_result
         if not self._active:
             return True
+        self._check_fork()
         return self._dispatcher.drain(time.monotonic() + self._budget(timeout_ms))
 
     @guarded(False)
     def close(self, timeout_ms: object = None) -> bool:
         """A final flush, then nothing more is sent. Every call returns the first call's outcome."""
         self._closed = True
+        self._check_fork()
         with self._close_lock:
             if self._close_result is not None:
                 return self._close_result
             result = True
             if self._active:
+                pending = self._dispatcher.pending()
+                if pending:
+                    self._say("debug", "closing", f"sending {pending} pending record(s) before closing")
                 result = self._dispatcher.drain(time.monotonic() + self._budget(timeout_ms))
                 self._dispatcher.abandon("send_error")
-                self._wake.set()
+                self._notify()
             for teardown in self._teardowns:
                 try:
                     teardown()
@@ -1049,6 +1071,16 @@ def _outcome(error: BaseException) -> tuple[object]:
         code = error.code
         return (code if isinstance(code, int) and 0 <= code <= 255 else 0 if code is None else 1,)
     return ("fail",)
+
+
+def _check_uwsgi(say: Callable[[str, str, str], None]) -> None:
+    try:
+        from uwsgi import opt  # type: ignore[import-not-found,import-untyped,unused-ignore]
+    except ImportError:
+        return
+    enabled = opt.get("enable-threads")
+    if "threads" not in opt and enabled in (None, False, b"0", b"false", "0", "false"):
+        say("warn", "uwsgi", "uWSGI runs without threads, so nothing can be sent. Start it with --enable-threads")
 
 
 def _version(text: str) -> tuple[int, ...]:

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
+import functools
 import http.client
 import importlib.util
 import logging
@@ -11,9 +13,11 @@ import sys
 import threading
 import weakref
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from ._client import Client, clients
+from ._transport import sending
 
 _users: dict[str, weakref.WeakSet[Client]] = {}
 _installed: set[str] = set()
@@ -33,13 +37,12 @@ def _join(name: str, client: Client, install: Callable[[], None]) -> Callable[[]
     return lambda: _users[name].discard(client)
 
 
-def _crash(error: BaseException | None, flush: bool) -> None:
-    if error is None or isinstance(error, KeyboardInterrupt):
-        return
-    for client in _users_of("excepthook"):
-        client._capture(error, None, {"mechanism": "uncaught", "handled": False, "level": "fatal"})
-        if flush:
-            client.flush()
+def _report(name: str, error: BaseException, mechanism: str = "uncaught", level: str | None = None) -> None:
+    try:
+        for client in _users_of(name):
+            client._capture(error, None, {"mechanism": mechanism, "handled": False, **({"level": level} if level else {})})
+    except Exception:
+        pass
 
 
 def excepthook(client: Client) -> Callable[[], None]:
@@ -47,10 +50,10 @@ def excepthook(client: Client) -> Callable[[], None]:
         previous = sys.excepthook
 
         def hook(kind: type[BaseException], error: BaseException, tb: Any) -> None:
-            try:
-                _crash(error, flush=True)
-            finally:
-                previous(kind, error, tb)
+            # Not in the REPL, where every typo would be sent. Exit flushes through atexit, so the traceback isn't held up.
+            if not isinstance(error, KeyboardInterrupt) and not hasattr(sys, "ps1"):
+                _report("excepthook", error, level="fatal")
+            previous(kind, error, tb)
 
         sys.excepthook = hook
 
@@ -58,38 +61,99 @@ def excepthook(client: Client) -> Callable[[], None]:
 
 
 def threads(client: Client) -> Callable[[], None]:
+    """Errors that end a thread, and a copy of the starting code's scope for each thread and executor job."""
+
     def install() -> None:
         previous = threading.excepthook
 
         def hook(args: Any) -> None:
-            try:
-                if not issubclass(args.exc_type, SystemExit):
-                    for c in _users_of("threading"):
-                        c._capture(args.exc_value, None, {"mechanism": "uncaught", "handled": False})
-            finally:
-                previous(args)
+            if not issubclass(args.exc_type, SystemExit) and args.exc_value is not None:
+                _report("threading", args.exc_value)
+            previous(args)
 
         threading.excepthook = hook
+        start = threading.Thread.start
+
+        def start_with_scope(self: threading.Thread) -> None:
+            try:
+                carried = _carry()
+                if any(scope is not None for _, scope, _ in carried):
+                    run = self.run
+                    self.run = lambda: _run_in(carried, run)  # type: ignore[method-assign]
+            except Exception:
+                pass
+            start(self)
+
+        threading.Thread.start = start_with_scope  # type: ignore[method-assign]
+        submit = ThreadPoolExecutor.submit
+
+        def submit_with_scope(self: ThreadPoolExecutor, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+            # Executor threads are reused, so every job gets its own context, even one queued outside a request.
+            try:
+                carried = _carry()
+                if carried:
+                    return submit(self, _run_in_copy, carried, functools.partial(fn, *args, **kwargs))
+            except Exception:
+                pass
+            return submit(self, fn, *args, **kwargs)
+
+        ThreadPoolExecutor.submit = submit_with_scope  # type: ignore[method-assign,assignment]
 
     return _join("threading", client, install)
 
 
+def _carry() -> list[tuple[Client, Any, Any]]:
+    return [(c, c._scope_var.get(), c._span_var.get()) for c in _users_of("threading")]
+
+
+def _run_in_copy(carried: list[tuple[Client, Any, Any]], fn: Callable[[], Any]) -> Any:
+    return contextvars.copy_context().run(_run_in, carried, fn)
+
+
+def _run_in(carried: list[tuple[Client, Any, Any]], fn: Callable[[], Any]) -> Any:
+    for client, scope, span in carried:
+        client._scope_var.set(scope.copy() if scope is not None else None)
+        client._span_var.set(span)
+    return fn()
+
+
 def asyncio_tasks(client: Client) -> Callable[[], None]:
     def install() -> None:
-        original = asyncio.BaseEventLoop.default_exception_handler
+        _patch_loop(asyncio.BaseEventLoop)
+        if importlib.util.find_spec("uvloop") is not None:
+            import uvloop
 
-        def handler(self: asyncio.BaseEventLoop, context: dict[str, Any]) -> None:
-            try:
-                error = context.get("exception")
-                if isinstance(error, Exception):
-                    for c in _users_of("asyncio"):
-                        c._capture(error, None, {"mechanism": "uncaught", "handled": False})
-            finally:
-                original(self, context)
-
-        asyncio.BaseEventLoop.default_exception_handler = handler  # type: ignore[method-assign]
+            _patch_loop(uvloop.Loop)
 
     return _join("asyncio", client, install)
+
+
+def _patch_loop(loop: Any) -> None:
+    original = loop.default_exception_handler
+
+    def handler(self: Any, context: dict[str, Any]) -> None:
+        error = context.get("exception")
+        if isinstance(error, Exception):
+            _report("asyncio", error)
+        original(self, context)
+
+    loop.default_exception_handler = handler
+
+
+def unraisable(client: Client) -> Callable[[], None]:
+    """Exceptions Python can only print, such as one raised in __del__."""
+
+    def install() -> None:
+        previous = sys.unraisablehook
+
+        def hook(info: Any) -> None:
+            if isinstance(info.exc_value, Exception) and info.exc_traceback is not None:
+                _report("unraisable", info.exc_value)
+            previous(info)
+
+        sys.unraisablehook = hook
+
+    return _join("unraisable", client, install)
 
 
 def at_exit(client: Client) -> Callable[[], None]:
@@ -100,11 +164,28 @@ def at_exit(client: Client) -> Callable[[], None]:
 
 
 def logs(client: Client) -> Callable[[], None]:
+    """Every logger's records at INFO and above, whatever handlers dictConfig leaves, and loggers with propagate off."""
     from ._logs import LoggingHandler
 
-    handler = LoggingHandler(client=client)
-    logging.getLogger().addHandler(handler)
-    return lambda: logging.getLogger().removeHandler(handler)
+    client._log_handler = LoggingHandler(logging.INFO, client)
+
+    def install() -> None:
+        original = logging.Logger.callHandlers
+
+        def call_handlers(self: logging.Logger, record: logging.LogRecord) -> None:
+            try:
+                original(self, record)
+            finally:
+                try:
+                    if record.levelno >= logging.INFO and not sending.get():
+                        for c in _users_of("logging"):
+                            c._log_handler.handle(record)
+                except Exception:
+                    pass
+
+        logging.Logger.callHandlers = call_handlers  # type: ignore[method-assign]
+
+    return _join("logging", client, install)
 
 
 def outgoing(client: Client) -> Callable[[], None]:
@@ -125,7 +206,7 @@ def otel(client: Client) -> Callable[[], None] | None:
 
 
 BUILTIN: dict[str, Callable[[Client], Callable[[], None] | None]] = {
-    "excepthook": excepthook, "threading": threads, "asyncio": asyncio_tasks, "atexit": at_exit,
+    "excepthook": excepthook, "threading": threads, "asyncio": asyncio_tasks, "unraisable": unraisable, "atexit": at_exit,
     "logging": logs, "http": outgoing, "otel": otel,
 }
 
@@ -152,7 +233,7 @@ def _end(spans: list[Any], status: int | None, error: BaseException | None = Non
 
 def _patch_http_client() -> None:
     connection = http.client.HTTPConnection
-    putrequest, getresponse = connection.putrequest, connection.getresponse
+    putrequest, endheaders, getresponse = connection.putrequest, connection.endheaders, connection.getresponse
 
     def patched_putrequest(self: http.client.HTTPConnection, method: str, url: str, *args: Any, **kwargs: Any) -> None:
         putrequest(self, method, url, *args, **kwargs)
@@ -162,13 +243,25 @@ def _patch_http_client() -> None:
             else:
                 scheme = "https" if isinstance(self, http.client.HTTPSConnection) else "http"
                 default = 443 if scheme == "https" else 80
-                full = f"{scheme}://{self.host}{'' if self.port == default else f':{self.port}'}{url}"
+                tunnel = getattr(self, "_tunnel_host", None)
+                host, port = (tunnel, getattr(self, "_tunnel_port", None)) if tunnel else (self.host, self.port)
+                full = f"{scheme}://{host}{'' if port in (default, None) else f':{port}'}{url}"
             spans, headers = _start(method, full)
             self._tasalio_spans = spans  # type: ignore[attr-defined]
             for key, value in headers.items():
                 self.putheader(key, value)
         except Exception:
             pass
+
+    def patched_endheaders(self: http.client.HTTPConnection, *args: Any, **kwargs: Any) -> None:
+        try:
+            endheaders(self, *args, **kwargs)
+        except BaseException as error:
+            spans = getattr(self, "_tasalio_spans", None)
+            if spans:
+                self._tasalio_spans = None  # type: ignore[attr-defined]
+                _end(spans, None, error)
+            raise
 
     def patched_getresponse(self: http.client.HTTPConnection, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
         spans = getattr(self, "_tasalio_spans", None)
@@ -184,6 +277,7 @@ def _patch_http_client() -> None:
         return response
 
     connection.putrequest = patched_putrequest  # type: ignore[method-assign]
+    connection.endheaders = patched_endheaders  # type: ignore[method-assign]
     connection.getresponse = patched_getresponse  # type: ignore[method-assign]
 
 
@@ -227,11 +321,15 @@ def _patch_httpx() -> None:
 
 
 def _after_fork() -> None:
+    """A lock held by another thread at fork stays held in the child, and the forking context's scope is the parent's."""
+    global _lock
+    _lock = threading.Lock()
+    package = sys.modules.get("tasalio")
+    if package is not None:
+        package._lock = threading.Lock()  # type: ignore[attr-defined]
     for client in list(clients):
-        try:
-            client._after_fork()
-        except Exception:
-            pass
+        client._scope_var.set(None)
+        client._span_var.set(None)
 
 
 os.register_at_fork(after_in_child=_after_fork)

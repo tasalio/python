@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import builtins
 import linecache
 import os
+import re
 import sys
 import sysconfig
 from types import FrameType, TracebackType
@@ -16,18 +18,18 @@ NOISE = (
     "Non-Error promise rejection captured",
     "Non-Error exception captured",
 )
-_SDK_DIR = os.path.dirname(os.path.abspath(__file__))
-_STDLIB = tuple({os.path.abspath(p) for p in (sysconfig.get_paths().get("stdlib"), sysconfig.get_paths().get("platstdlib")) if p})
+_SDK_DIR = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+_NOT_APP = tuple({os.path.normcase(os.path.abspath(p)) + os.sep for p in (sysconfig.get_paths().get("stdlib"), sysconfig.get_paths().get("platstdlib")) if p}
+                 | {_SDK_DIR + os.sep})
+_DEPENDENCIES = re.compile(r"[\\/](?:dist|site)-packages[\\/]", re.IGNORECASE)
 _CWD = os.getcwd()
+_GROUP: Any = getattr(builtins, "BaseExceptionGroup", ())
 
 
 def in_app(path: str) -> bool:
-    if not path or path.startswith("<"):
+    if not path or path.startswith("<") or _DEPENDENCIES.search(path):
         return False
-    if "site-packages" in path or "dist-packages" in path:
-        return False
-    absolute = os.path.abspath(path)
-    return not absolute.startswith(_SDK_DIR) and not absolute.startswith(_STDLIB)
+    return not os.path.normcase(os.path.abspath(path)).startswith(_NOT_APP)
 
 
 def _file(path: str) -> str:
@@ -81,7 +83,7 @@ def frames_here() -> list[dict[str, Any]]:
     while frame is not None and len(stack) < 200:
         stack.append(frame)
         frame = frame.f_back
-    stack = [f for f in stack if not os.path.abspath(f.f_code.co_filename).startswith(_SDK_DIR)]
+    stack = [f for f in stack if not os.path.normcase(os.path.abspath(f.f_code.co_filename)).startswith(_SDK_DIR + os.sep)]
     stack.reverse()
     return [_frame(f, f.f_lineno, None) for f in stack[-50:]]
 
@@ -95,12 +97,18 @@ def describe(error: BaseException) -> str:
 
 
 def exceptions(error: BaseException) -> list[dict[str, Any]]:
-    """The cause chain, thrown first, frames crash last."""
+    """The cause chain, thrown first, frames crash last. An exception group is followed by its exceptions, depth first."""
     chain: list[BaseException] = []
-    current: BaseException | None = error
-    while current is not None and len(chain) < 5 and all(current is not seen for seen in chain):
-        chain.append(current)
-        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+
+    def walk(current: BaseException | None) -> None:
+        while current is not None and len(chain) < 5 and all(current is not seen for seen in chain):
+            chain.append(current)
+            if isinstance(current, _GROUP):
+                for child in current.exceptions:
+                    walk(child)
+            current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+
+    walk(error)
     out = []
     for exc in chain:
         kind = type(exc)

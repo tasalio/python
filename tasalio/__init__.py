@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
@@ -12,7 +13,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from ._client import SPEC, Client, Logger, Unit
+from ._client import SPEC, Client, Logger
 from ._logs import LoggingHandler
 from ._scope import Scope, Span
 from ._transport import VERSION
@@ -25,7 +26,6 @@ __all__ = [
     "LoggingHandler",
     "Scope",
     "Span",
-    "Unit",
     "add_breadcrumb",
     "capture_exception",
     "capture_message",
@@ -269,29 +269,35 @@ async def _heartbeat_async(token: str, fn: Callable[..., Any], args: tuple[Any, 
 
 
 def serverless(handler: F) -> F:
-    """Wraps a Lambda-style handler: errors are captured and everything is flushed before it returns."""
+    """Wraps a Lambda-style handler: each call gets a fresh scope, errors are captured, and what is queued is sent before it returns."""
     if inspect.iscoroutinefunction(handler):
         @functools.wraps(handler)
         async def run_async(*args: Any, **kwargs: Any) -> Any:
+            async def call() -> Any:
+                try:
+                    return await handler(*args, **kwargs)
+                except Exception as error:
+                    capture_exception(error, {"handled": False, "mechanism": "uncaught"})
+                    raise
+                finally:
+                    await asyncio.to_thread(flush)
+
+            return await enter_scope(call)
+
+        return run_async  # type: ignore[return-value]
+
+    @functools.wraps(handler)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        def call() -> Any:
             try:
-                return await handler(*args, **kwargs)
+                return handler(*args, **kwargs)
             except Exception as error:
                 capture_exception(error, {"handled": False, "mechanism": "uncaught"})
                 raise
             finally:
                 flush()
 
-        return run_async  # type: ignore[return-value]
-
-    @functools.wraps(handler)
-    def run(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return handler(*args, **kwargs)
-        except Exception as error:
-            capture_exception(error, {"handled": False, "mechanism": "uncaught"})
-            raise
-        finally:
-            flush()
+        return enter_scope(call)
 
     return run  # type: ignore[return-value]
 
