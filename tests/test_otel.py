@@ -4,8 +4,12 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 
 def test_otel_setup_exports_spans_with_identity() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    pytest.importorskip("opentelemetry.instrumentation.requests")
     code = textwrap.dedent("""
         import gzip, json, threading, http.server, requests, tasalio, tasalio.otel
         from opentelemetry import trace
