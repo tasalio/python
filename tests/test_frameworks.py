@@ -245,3 +245,26 @@ def test_logging_handler_turns_exceptions_into_errors() -> None:
     [error] = recorder.items("/v1/errors")
     assert error["mechanism"]["type"] == "logger" and error["exceptions"][0]["type"] == "KeyError"
     assert error["breadcrumbs"][0]["message"] == "charging card"
+
+
+def test_loguru_sink() -> None:
+    loguru = pytest.importorskip("loguru")
+    import tasalio.loguru
+
+    recorder = Recorder()
+    use(client(recorder))
+    handler = loguru.logger.add(tasalio.loguru.sink)
+    try:
+        loguru.logger.bind(order=3).info("paid")
+        try:
+            raise ZeroDivisionError("division by zero")
+        except ZeroDivisionError:
+            loguru.logger.exception("failed")
+    finally:
+        loguru.logger.remove(handler)
+    assert tasalio.flush()
+    logs = recorder.items("/v1/logs")
+    assert [(r["body"]["stringValue"], r["severityText"]) for r in logs] == [("paid", "info"), ("failed", "error")]
+    assert attrs(logs[0])["order"] == 3
+    [error] = recorder.items("/v1/errors")
+    assert error["mechanism"]["type"] == "logger" and error["exceptions"][0]["type"] == "ZeroDivisionError"
