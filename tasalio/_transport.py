@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import base64
 import contextvars
 import email.utils
 import gzip
+import http.client
 import json
+import os
 import random
+import ssl
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -131,22 +135,109 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
+class HttpTransport:
+    """Sends over one kept-alive connection per process, made again after an error or a fork. Never follows redirects.
+
+    The proxy comes from the environment and is looked up once, here: a lookup in a forked child can crash on macOS.
+    """
+
+    def __init__(self, host: str, ca_certs: str | None, say: Say) -> None:
+        self.ca_certs = ca_certs or os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+        self.say = say
+        parts = urllib.parse.urlsplit(host)
+        self.proxies = {parts.netloc: _proxy(parts)}
+        self.pid = -1
+
+    def _fresh(self) -> None:
+        # Made in the process that sends, so gevent workers forked from a --preload master get patched primitives.
+        self.pid = os.getpid()
+        self.lock = threading.Lock()
+        self.conn: tuple[tuple[str, str], http.client.HTTPConnection] | None = None
+        self.context: ssl.SSLContext | None = None
+
+    def __call__(self, method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> tuple[int, Mapping[str, str], bytes]:
+        if self.pid != os.getpid():
+            self._fresh()
+        if not self.lock.acquire(blocking=False):
+            return self._request(method, url, body, headers, timeout, keep=False)
+        try:
+            return self._request(method, url, body, headers, timeout, keep=True)
+        finally:
+            self.lock.release()
+
+    def _request(self, method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float,
+                 keep: bool) -> tuple[int, Mapping[str, str], bytes]:
+        parts = urllib.parse.urlsplit(url)
+        if parts.netloc not in self.proxies:
+            self.proxies[parts.netloc] = _proxy(parts)
+        proxy = self.proxies[parts.netloc]
+        key = (parts.scheme, parts.netloc)
+        reused = keep and self.conn is not None and self.conn[0] == key
+        conn = self.conn[1] if reused and self.conn else self._connect(parts, proxy, timeout)
+        if keep:
+            self.conn = None
+        target = url if proxy and parts.scheme == "http" else (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        try:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            extra = {"Proxy-Authorization": proxy[2]} if proxy and proxy[2] and parts.scheme == "http" else {}
+            conn.request(method, target, body=body if method == "POST" else None, headers={**headers, **extra})
+            response = conn.getresponse()
+            data = response.read(65537)
+        except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+            conn.close()
+            if reused:
+                return self._request(method, url, body, headers, timeout, keep)
+            raise
+        except BaseException:
+            conn.close()
+            raise
+        if keep and not response.will_close and len(data) <= 65536:
+            self.conn = (key, conn)
+        else:
+            conn.close()
+        return response.status, dict(response.getheaders()), data[:65536]
+
+    def _connect(self, parts: urllib.parse.SplitResult, proxy: tuple[str, int, str | None] | None, timeout: float) -> http.client.HTTPConnection:
+        host, port = parts.hostname or "", parts.port
+        if parts.scheme != "https":
+            return http.client.HTTPConnection(*(proxy[:2] if proxy else (host, port)), timeout=timeout)
+        if self.context is None:
+            self.context = self._ssl()
+        if not proxy:
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self.context)
+        conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=timeout, context=self.context)
+        conn.set_tunnel(host, port, headers={"Proxy-Authorization": proxy[2]} if proxy[2] else None)
+        return conn
+
+    def _ssl(self) -> ssl.SSLContext:
+        if self.ca_certs:
+            try:
+                if os.path.isdir(self.ca_certs):
+                    return ssl.create_default_context(capath=self.ca_certs)
+                return ssl.create_default_context(cafile=self.ca_certs)
+            except (OSError, ssl.SSLError) as error:
+                self.say("warn", "ca_certs", f"could not load the CA bundle {self.ca_certs!r} ({error}); using the system's certificates")
+        return ssl.create_default_context()
 
 
-_opener = urllib.request.build_opener(_NoRedirect)
-_opener.addheaders = []
-
-
-def urllib_transport(method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> tuple[int, Mapping[str, str], bytes]:
-    request = urllib.request.Request(url, data=body if method == "POST" else None, headers=dict(headers), method=method)
+def _proxy(parts: urllib.parse.SplitResult) -> tuple[str, int, str | None] | None:
+    """(host, port, Proxy-Authorization) from HTTPS_PROXY / HTTP_PROXY and NO_PROXY, or None."""
     try:
-        with _opener.open(request, timeout=timeout) as response:
-            return response.status, dict(response.headers), response.read(65536)
-    except urllib.error.HTTPError as error:
-        return error.code, dict(error.headers or {}), error.read(65536) if error.fp else b""
+        if not parts.hostname or urllib.request.proxy_bypass(parts.hostname):
+            return None
+        raw = urllib.request.getproxies().get(parts.scheme)
+        if not raw:
+            return None
+        proxy = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
+        auth = None
+        if proxy.username:
+            secret = f"{urllib.parse.unquote(proxy.username)}:{urllib.parse.unquote(proxy.password or '')}"
+            auth = "Basic " + base64.b64encode(secret.encode()).decode()
+        return proxy.hostname or "", proxy.port or 80, auth
+    except Exception:
+        return None
 
 
 class Dispatcher:
@@ -170,7 +261,8 @@ class Dispatcher:
         self.reset()
 
     def reset(self) -> None:
-        self.lock = threading.Lock()
+        # Re-entrant: a garbage-collector finalizer that logs while this thread holds the lock must not deadlock it.
+        self.lock = threading.RLock()
         self.send_lock = threading.Lock()
         self.queues: dict[Stream, list[Entry]] = {s: [] for s in STREAMS}
         self.reports: Counter[tuple[str, str]] = Counter()
@@ -250,13 +342,16 @@ class Dispatcher:
             if not chunk:
                 break
             reported |= not stream.otlp
-            outcome = self._send_chunk(stream, chunk, deadline)
+            try:
+                outcome = self._send_chunk(stream, chunk, deadline)
+            except Exception as error:
+                self.say("warn", f"internal:{stream.path}", f"{len(chunk)} record(s) for {stream.path} were dropped by an SDK fault: {error!r}")
+                self._finish(chunk, FAILED, "send_error")
+                outcome = "done"
             if outcome == "split":
                 limit = max(1, len(chunk) // 2)
             elif outcome == "stop":
                 break
-            else:
-                limit = stream.max_items
         return reported
 
     def _take(self, stream: Stream, owed: dict[int, Entry], limit: int) -> list[Entry]:
@@ -397,10 +492,10 @@ class Dispatcher:
         items = [e.json for e in chunk if e.category != "identify"]
         if stream is LOGS:
             text = f'{{"resourceLogs":[{{"resource":{self.resource},"scopeLogs":[{{"scope":{SCOPE},"logRecords":[{",".join(items)}]}}]}}]}}'
-            return text.encode(), Counter()
+            return text.encode("utf-8", "replace"), Counter()
         if stream is SPANS:
             text = f'{{"resourceSpans":[{{"resource":{self.resource},"scopeSpans":[{{"scope":{SCOPE},"spans":[{",".join(items)}]}}]}}]}}'
-            return text.encode(), Counter()
+            return text.encode("utf-8", "replace"), Counter()
         parts = [f'"{"errors" if stream is ERRORS else "batch"}":[{",".join(items)}]']
         identify = [e.json for e in chunk if e.category == "identify"]
         if identify:
@@ -410,7 +505,7 @@ class Dispatcher:
         if taken:
             discarded = [{"reason": r, "category": c, "quantity": n} for (r, c), n in taken.items()]
             parts.append('"client_report":' + json.dumps({"discarded": discarded}, separators=(",", ":")))
-        return ("{" + ",".join(parts) + "}").encode(), taken
+        return ("{" + ",".join(parts) + "}").encode("utf-8", "replace"), taken
 
     def _commit(self, taken: Counter[tuple[str, str]]) -> None:
         self.reports.subtract(taken)

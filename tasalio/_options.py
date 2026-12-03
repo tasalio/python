@@ -37,6 +37,7 @@ class Options:
     flush_at: int = 100
     flush_interval_ms: int = 5000
     max_queue_size: int = 1000
+    ca_certs: str | None = None
     request_timeout_ms: int = 10000
     shutdown_timeout_ms: int = 2000
     send_default_pii: bool = False
@@ -118,8 +119,8 @@ def _check(name: str, value: Any) -> Any:
         return value if isinstance(value, bool) else _BAD
     if isinstance(default, int):
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else _BAD
-    if name in ("key", "release", "service") or isinstance(default, str):
-        if value is None and name in ("key", "release", "service"):
+    if name in ("key", "release", "service", "ca_certs") or isinstance(default, str):
+        if value is None and name in ("key", "release", "service", "ca_certs"):
             return None
         return value if isinstance(value, str) and value else _BAD
     if FIELDS[name].default_factory is list:
