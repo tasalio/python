@@ -1,7 +1,8 @@
 """Celery: call tasalio.celery.setup() where the Celery app is made.
 
 Each task runs in its own scope, continuing the trace and identity of whatever queued it, with a
-CONSUMER span. A failed task is captured with mechanism "job". A beat entry reports to a heartbeat
+CONSUMER span. A failed task is captured with mechanism "job", unless the task lists the exception in
+`throws` as an expected failure. A beat entry reports to a heartbeat
 when its options carry the token: {"options": {"headers": {"tasalio_heartbeat": "<token>"}}}.
 """
 from __future__ import annotations
@@ -71,7 +72,7 @@ def _prerun(task_id: str | None = None, task: Any = None, **extra: Any) -> None:
         request = task.request
         queue = (getattr(request, "delivery_info", None) or {}).get("routing_key")
         headers = {"traceparent": _header(request, "tasalio_trace"), "baggage": _header(request, "tasalio_baggage")}
-        unit = client.begin({k: v for k, v in headers.items() if v}, task.name, CONSUMER,
+        unit = client._begin({k: v for k, v in headers.items() if v}, task.name, CONSUMER,
                             {"messaging.system": "celery", "messaging.destination.name": queue})
         unit.scope.user_id = valid_id(_header(request, "tasalio_user"))
         unit.scope.context["celery"] = {"task": task.name, "id": task_id, "retries": getattr(request, "retries", 0)}
@@ -83,14 +84,15 @@ def _prerun(task_id: str | None = None, task: Any = None, **extra: Any) -> None:
         pass
 
 
-def _failure(task_id: str | None = None, exception: BaseException | None = None, **extra: Any) -> None:
+def _failure(sender: Any = None, task_id: str | None = None, exception: BaseException | None = None, **extra: Any) -> None:
     try:
         found = _units.get(task_id or "")
         if exception is None or found is None:
             return
         unit, heartbeat = found
         unit.span.set_error(describe(exception))
-        unit.client._capture(exception, None, {"mechanism": "job", "handled": False})
+        if not isinstance(exception, tuple(getattr(sender, "throws", None) or ())):
+            unit.client._capture(exception, None, {"mechanism": "job", "handled": False})
         if heartbeat:
             unit.client.check_in(heartbeat, "fail", task_id, describe(exception))
     except Exception:

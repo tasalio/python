@@ -1,7 +1,7 @@
 """Django: add "tasalio.django" to INSTALLED_APPS. Options come from settings.TASALIO and TASALIO_* env vars.
 
 The app inserts TasalioMiddleware first in MIDDLEWARE, captures what Django reports through
-got_request_exception, puts request.user on errors, links a login to the visitor's device, and
+got_request_exception, puts request.user on errors once something has loaded it, links a login to the visitor's device, and
 traces ORM queries.
 """
 from __future__ import annotations
@@ -41,14 +41,7 @@ class TasalioMiddleware:
         except BaseException as error:
             _end(unit, request, None, error)
             raise
-        _end(unit, request, response, None)
-        return response
-
-    def process_view(self, request: Any, view: Any, args: Any, kwargs: Any) -> None:
-        unit = getattr(request, "_tasalio_unit", None)
-        match = getattr(request, "resolver_match", None)
-        if unit is not None and match is not None and match.route:
-            unit.set_route("/" + str(match.route).lstrip("^/"))
+        return _respond(unit, request, response)
 
     async def _async_call(self, request: Any) -> Any:
         unit = _begin(request)
@@ -59,8 +52,7 @@ class TasalioMiddleware:
         except BaseException as error:
             _end(unit, request, None, error)
             raise
-        _end(unit, request, response, None)
-        return response
+        return _respond(unit, request, response)
 
 
 def _client() -> Client:
@@ -80,21 +72,42 @@ def _begin(request: Any) -> Unit | None:
         host = headers.get("host", "")
         url = f"{request.scheme}://{host}{path}"
         attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-        unit = client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+        unit = client._begin(headers, method, SERVER, attributes, client._request_info(method, url, headers), method)
         unit.scope.user_resolver = lambda: _user_id(request)
-        request._tasalio_unit = unit
+        unit.scope.route_resolver = lambda: _route(request)
         return unit
     except Exception:
         return None
 
 
 def _user_id(request: Any) -> object:
-    user = getattr(request, "user", None)
-    return user.pk if user is not None and getattr(user, "is_authenticated", False) else None
+    """The user only when something already loaded it: forcing request.user costs a session and a user query,
+    and in an async view raises SynchronousOnlyOperation."""
+    from django.utils.functional import LazyObject
+
+    found = vars(request)
+    user = found.get("user")
+    if user is None or isinstance(user, LazyObject):
+        user = found.get("_cached_user") or found.get("_acached_user")
+    return user.pk if getattr(user, "is_authenticated", False) else None
+
+
+def _route(request: Any) -> str | None:
+    match = getattr(request, "resolver_match", None)
+    return "/" + str(match.route).lstrip("^/") if match is not None and match.route else None
+
+
+def _respond(unit: Unit, request: Any, response: Any) -> Any:
+    if getattr(response, "streaming", False) and hasattr(response, "_resource_closers"):
+        response._resource_closers.append(lambda: _end(unit, request, response, None))
+    else:
+        _end(unit, request, response, None)
+    return response
 
 
 def _end(unit: Unit, request: Any, response: Any, error: BaseException | None) -> None:
     try:
+        unit.set_route(_route(request))
         unit.status = getattr(response, "status_code", None) or (500 if error is not None else None)
         if isinstance(error, Exception):
             unit.client._capture(error, None, {"mechanism": "framework", "handled": False})

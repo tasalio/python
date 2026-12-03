@@ -30,6 +30,11 @@ class TasalioMiddleware:
         except BaseException as error:
             end(unit, error)
             raise
+        wrapper = environ.get("wsgi.file_wrapper")
+        if isinstance(wrapper, type) and isinstance(result, wrapper):
+            # Handed back as is, so the server can still send the file itself (sendfile, uWSGI offload).
+            end(unit, None)
+            return result  # type: ignore[return-value]
         return _Body(result, unit)
 
 
@@ -46,7 +51,7 @@ def begin(client: Client | None, environ: dict[str, Any]) -> Unit | None:
         host = headers.get("host") or str(environ.get("SERVER_NAME", ""))
         url = f"{environ.get('wsgi.url_scheme', 'http')}://{host}{path}"
         attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-        unit = client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+        unit = client._begin(headers, method, SERVER, attributes, client._request_info(method, url, headers), method)
         environ["tasalio.unit"] = unit
         return unit
     except Exception:

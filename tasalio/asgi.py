@@ -21,7 +21,12 @@ class TasalioMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         unit = self._begin(scope) if scope.get("type") == "http" else None
         if unit is None:
-            return await self.app(scope, receive, send)
+            try:
+                return await self.app(scope, receive, send)
+            except Exception as error:
+                if scope.get("type") in ("websocket", "lifespan"):
+                    _report(self._client, error)
+                raise
 
         async def send_wrapper(message: Message) -> None:
             if message.get("type") == "http.response.start":
@@ -52,7 +57,7 @@ class TasalioMiddleware:
             host = headers.get("host") or str(server[0])
             url = f"{scope.get('scheme', 'http')}://{host}{path}"
             attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-            unit = client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+            unit = client._begin(headers, method, SERVER, attributes, client._request_info(method, url, headers), method)
             unit.scope.route_resolver = lambda: self.route(scope)
             return unit
         except Exception:
@@ -72,3 +77,12 @@ class TasalioMiddleware:
             unit.finish(error)
         except Exception:
             pass
+
+
+def _report(client: Client | None, error: BaseException) -> None:
+    try:
+        from . import _ensure
+
+        (client or _ensure())._capture(error, None, {"mechanism": "framework", "handled": False})
+    except Exception:
+        pass

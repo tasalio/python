@@ -1,9 +1,13 @@
-"""FastAPI and Starlette: app.add_middleware(TasalioMiddleware)."""
+"""FastAPI and Starlette: app.add_middleware(TasalioMiddleware).
+
+An exception an exception handler turns into a 5xx answer, HTTPException(500) included, is reported too.
+"""
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
-from .asgi import Scope
+from .asgi import Scope, _report
 from .asgi import TasalioMiddleware as _AsgiMiddleware
 
 __all__ = ["TasalioMiddleware"]
@@ -26,3 +30,38 @@ class TasalioMiddleware(_AsgiMiddleware):
         except Exception:
             pass
         return None
+
+
+def _watch(handler: Any) -> Any:
+    async def watched(request: Any, error: Exception) -> Any:
+        response = handler(request, error)
+        if inspect.isawaitable(response):
+            response = await response
+        if getattr(response, "status_code", 0) >= 500:
+            _report(None, error)
+        return response
+
+    return watched
+
+
+def _patch() -> None:
+    # Before any app is built: Starlette makes its ExceptionMiddleware ahead of user middleware.
+    try:
+        from starlette.middleware.exceptions import ExceptionMiddleware
+
+        init = ExceptionMiddleware.__init__
+
+        def patched(self: Any, *args: Any, **kwargs: Any) -> None:
+            init(self, *args, **kwargs)
+            try:
+                for kind, handler in list(self._exception_handlers.items()):
+                    self._exception_handlers[kind] = _watch(handler)
+            except Exception:
+                pass
+
+        ExceptionMiddleware.__init__ = patched  # type: ignore[method-assign]
+    except Exception:
+        pass
+
+
+_patch()
