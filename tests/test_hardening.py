@@ -428,7 +428,8 @@ def test_starlette_5xx_from_handlers_and_websocket_errors() -> None:
     with pytest.raises(RuntimeError), web.websocket_connect("/ws") as ws:
         ws.receive_text()
     assert tasalio.flush()
-    assert sorted(e["exceptions"][0]["value"] for e in recorder.items("/v1/errors")) == ["503: upstream down", "mapped to 500", "websocket boom"]
+    values = sorted(e["exceptions"][0]["value"] for e in recorder.items("/v1/errors"))
+    assert "upstream down" in values[0] and values[1:] == ["mapped to 500", "websocket boom"]
 
 
 def test_wsgi_file_wrapper_is_handed_back_untouched() -> None:

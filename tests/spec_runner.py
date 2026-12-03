@@ -22,13 +22,13 @@ from tasalio.asgi import TasalioMiddleware as AsgiMiddleware
 from tasalio.wsgi import TasalioMiddleware as WsgiMiddleware
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = json.loads((ROOT / "tasalio-spec.json").read_text())
+MANIFEST = json.loads((ROOT / "tasalio-spec.json").read_text(encoding="utf-8"))
 FIXTURES = ROOT / "spec" / "fixtures"
 NO_METHOD = object()
 
 
 def load(name: str) -> list[dict[str, Any]]:
-    data = json.loads((FIXTURES / f"{name}.json").read_text())
+    data = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
     return list(data.get("scenarios") or data.get("cases") or [])
 
 

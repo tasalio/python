@@ -61,7 +61,7 @@ python_version = "3.10"
 packages = ["tasalio"]
 
 [[tool.mypy.overrides]]
-module = ["celery.*", "kombu.*", "opentelemetry.*", "loguru.*"]
+module = ["celery.*", "kombu.*", "opentelemetry.*", "loguru.*", "uvloop.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
