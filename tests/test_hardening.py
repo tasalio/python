@@ -1,0 +1,502 @@
+from __future__ import annotations
+
+import asyncio
+import gzip
+import http.server
+import json
+import logging
+import logging.config
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import types
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import pytest
+from helpers import Recorder, attrs, client, use
+from test_core import run_python
+
+import tasalio
+from tasalio import _errors
+from tasalio._transport import HttpTransport, _proxy
+
+needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this platform")
+
+
+class Ingest:
+    """A local stub ingest whose answer is switched by `mode`: ok, 500, 429, 413, slow, reset, garbage."""
+
+    def __init__(self) -> None:
+        self.mode = "ok"
+        self.items: list[Any] = []
+        ingest = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                body = json.loads(raw) if raw else {}
+                mode = ingest.mode
+                if mode == "reset":
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.close_connection = True
+                    return
+                if mode == "garbage":
+                    self.wfile.write(b"\x00\xffnot http at all\r\n\r\n")
+                    self.close_connection = True
+                    return
+                if mode == "slow":
+                    time.sleep(10)
+                items = body.get("batch") or body.get("errors") or []
+                status = {"500": 500, "429": 429}.get(mode, 413 if mode == "413" and len(items) > 10 else 202)
+                if status == 202:
+                    ingest.items += items
+                answer = json.dumps({"error": "rate_limited"} if status == 429 else {}).encode()
+                self.send_response(status)
+                if status == 429:
+                    self.send_header("Retry-After", "60")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            do_GET = do_POST  # noqa: N815
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def ingest() -> Iterator[Ingest]:
+    stub = Ingest()
+    yield stub
+    stub.server.shutdown()
+
+
+def closed_port() -> str:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+@pytest.mark.parametrize("mode", ["down", "500", "429", "413", "slow", "reset", "garbage"])
+def test_a_failing_ingest_never_slows_or_breaks_the_app(ingest: Ingest, mode: str) -> None:
+    ingest.mode = mode
+    c = tasalio.Client(key="tsl_sk_x", host=closed_port() if mode == "down" else ingest.url, default_integrations=False,
+                       request_timeout_ms=500, flush_at=5)
+    started = time.monotonic()
+    for i in range(200):
+        c.track("e", {"i": i})
+        c.capture_message(f"m{i}")
+        c.logger.info("l")
+    assert time.monotonic() - started < 1.0
+    started = time.monotonic()
+    ok = c.flush(3000 if mode == "413" else 1000)
+    assert time.monotonic() - started < 4
+    assert c.close(500) is ok
+    assert ok is (mode == "413")
+    if mode == "413":
+        assert len(ingest.items) == 400
+
+
+def test_the_ingest_recovering_delivers_what_was_held(ingest: Ingest) -> None:
+    ingest.mode = "500"
+    c = tasalio.Client(key="tsl_sk_x", host=ingest.url, default_integrations=False, flush_interval_ms=50)
+    c.track("held")
+    assert not c.flush(300)
+    ingest.mode = "ok"
+    deadline = time.monotonic() + 5
+    while not ingest.items and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert [e["name"] for e in ingest.items] == ["held"]
+    c.close()
+
+
+def test_a_lone_surrogate_costs_nothing_else() -> None:
+    recorder = Recorder()
+    c = client(recorder, before_track=lambda e: {**e, "payload": {"bad": "\ud800"}})
+    c.track("fine")
+    c.track("odd\udfff")
+    assert c.flush()
+    assert [e["name"] for e in recorder.items("/v1/batch")] == ["fine", "odd?"]
+    assert recorder.items("/v1/batch")[0]["payload"] == {"bad": "?"}
+
+
+def test_a_fault_while_building_a_batch_is_counted_not_lost(monkeypatch: Any) -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    c.track("a")
+    monkeypatch.setattr(c._dispatcher, "_build", lambda *a: (_ for _ in ()).throw(RuntimeError("broken")))
+    assert not c.flush()
+    monkeypatch.undo()
+    c.track("b")
+    assert c.flush()
+    [report] = [r["body"]["client_report"] for r in recorder.requests if r["body"] and "client_report" in r["body"]]
+    assert report["discarded"] == [{"reason": "send_error", "category": "event", "quantity": 1}]
+
+
+def test_reentrant_enqueue_from_a_finalizer_does_not_deadlock() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+
+    class Logs(list):  # type: ignore[type-arg]
+        def append(self, item: Any) -> None:
+            super().append(item)
+            if len(self) == 1:
+                c.track("from a finalizer")
+
+    c._dispatcher.queues[next(s for s in c._dispatcher.queues if s.path == "/v1/batch")] = Logs()
+    done = threading.Event()
+    threading.Thread(target=lambda: (c.track("outer"), done.set()), daemon=True).start()
+    assert done.wait(3)
+    assert c.flush()
+    assert sorted(e["name"] for e in recorder.items("/v1/batch")) == ["from a finalizer", "outer"]
+
+
+def test_queued_first_when_no_thread_can_start(monkeypatch: Any) -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    c._thread = None
+    monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("can't create new thread at interpreter shutdown")))
+    c.track("at shutdown")
+    monkeypatch.undo()
+    assert c.close()
+    assert [e["name"] for e in recorder.items("/v1/batch")] == ["at shutdown"]
+
+
+def test_threads_and_executor_jobs_get_a_copy_of_the_request_scope() -> None:
+    recorder = Recorder()
+    c = client(recorder, disabled_integrations=["logging", "excepthook", "asyncio", "atexit"])
+    seen: dict[str, Any] = {}
+    unit = c._begin({}, "GET", 2)
+    c.set_user("u1")
+
+    def in_thread() -> None:
+        seen["thread"] = c.get_current_scope().user()
+        c.set_user("thread-user")
+        c.set_tag("from", "thread")
+
+    t = threading.Thread(target=in_thread)
+    t.start()
+    t.join()
+    with ThreadPoolExecutor(1) as pool:
+        seen["job"] = pool.submit(lambda: (c.set_tag("job", "1"), c.get_current_scope().user())[1]).result()
+        unit.finish()
+        seen["outside"] = pool.submit(lambda: c.get_current_scope() is c._root).result()
+    assert seen == {"thread": "u1", "job": "u1", "outside": True}
+    assert unit.scope.user_id == "u1" and unit.scope.tags == {}
+    assert c._root.user_id is None and c._root.tags == {}
+
+
+def test_exception_groups_list_their_exceptions() -> None:
+    if sys.version_info < (3, 11):
+        pytest.skip("ExceptionGroup is new in 3.11")
+    try:
+        raise ExceptionGroup("many", [ValueError("one"), KeyError("two")])  # noqa: F821
+    except Exception as error:
+        chain = _errors.exceptions(error)
+    assert [(e["type"], e["value"]) for e in chain] == [("ExceptionGroup", "many (2 sub-exceptions)"), ("ValueError", "one"), ("KeyError", "'two'")]
+
+
+def test_in_app_on_path_boundaries() -> None:
+    assert not _errors.in_app(r"C:\Python312\Lib\site-packages\django\core.py")
+    assert not _errors.in_app("/usr/lib/python3/dist-packages/x.py")
+    assert _errors.in_app(os.path.join(os.getcwd(), "app", "views.py"))
+    assert _errors.in_app(_errors._SDK_DIR + "_app" + os.sep + "views.py")
+    assert not _errors.in_app(tasalio.__file__)
+
+
+def test_uwsgi_without_threads_warns(monkeypatch: Any) -> None:
+    lines: list[str] = []
+    logger = types.SimpleNamespace(warning=lines.append, error=lines.append, debug=lambda m: None)
+    monkeypatch.setitem(sys.modules, "uwsgi", types.SimpleNamespace(opt={"master": True}))
+    tasalio.Client(key="tsl_sk_x", host="http://h", transport=Recorder(), default_integrations=False, logger=logger).close()
+    monkeypatch.setitem(sys.modules, "uwsgi", types.SimpleNamespace(opt={"enable-threads": True}))
+    tasalio.Client(key="tsl_sk_x", host="http://h", transport=Recorder(), default_integrations=False, logger=logger).close()
+    assert [line for line in lines if "enable-threads" in line] == [lines[0]] and len(lines) == 1
+
+
+def test_logging_survives_dictconfig_and_sees_every_logger() -> None:
+    recorder = Recorder()
+    c = client(recorder, disabled_integrations=["excepthook", "threading", "asyncio", "atexit"])
+    try:
+        logging.config.dictConfig({"version": 1, "disable_existing_loggers": False, "root": {"level": "DEBUG", "handlers": []}})
+        quiet = logging.getLogger("app.quiet")
+        quiet.propagate = False
+        quiet.info("not propagated")
+        logging.getLogger("app").debug("too fine")
+        logging.getLogger("app").info("kept")
+        handler = tasalio.LoggingHandler(client=c)
+        logging.getLogger().addHandler(handler)
+        logging.getLogger("app").warning("once")
+        logging.getLogger().removeHandler(handler)
+    finally:
+        c.close()
+        logging.getLogger().setLevel(logging.WARNING)
+    assert [r["body"]["stringValue"] for r in recorder.items("/v1/logs")] == ["not propagated", "kept", "once"]
+
+
+def test_a_custom_transport_that_logs_does_not_feed_itself() -> None:
+    recorder = Recorder()
+    log = logging.getLogger("urllib3.connectionpool")
+    log.setLevel(logging.DEBUG)
+
+    def transport(*args: Any) -> Any:
+        log.info("Starting new HTTPS connection")
+        return recorder(*args)
+
+    c = tasalio.Client(key="tsl_sk_x", host="http://h", transport=transport, disabled_integrations=["excepthook", "threading", "asyncio", "atexit"])
+    c.logger.info("one")
+    assert c.flush()
+    c.logger.info("two")
+    assert c.close()
+    assert [r["body"]["stringValue"] for r in recorder.items("/v1/logs")] == ["one", "two"]
+
+
+def test_hooks_never_fail_and_skip_the_repl() -> None:
+    result = run_python("""
+        import sys, threading, tasalio
+        c = tasalio.init(key="tsl_sk_x", host="http://h", transport=lambda *a: (202, {}, b"{}"))
+        c._capture = lambda *a, **k: 1 / 0
+        t = threading.Thread(target=lambda: 1 / 0); t.start(); t.join()
+        sys.ps1 = ">>> "
+        del c._capture
+        seen = []
+        c._capture = lambda *a, **k: seen.append(a)
+        sys.excepthook(ValueError, ValueError("typo"), None)
+        print("REPL", len(seen))
+    """)
+    assert "REPL 0" in result.stdout and "Error in sys.excepthook" not in result.stderr, result.stderr
+    assert "ZeroDivisionError: division by zero" in result.stderr
+
+
+def test_unraisable_errors_are_captured() -> None:
+    result = run_python("""
+        import tasalio
+        sent = []
+        c = tasalio.init(key="tsl_sk_x", host="http://h", transport=lambda *a: (202, {}, b"{}"))
+        c._capture = lambda error, *a: sent.append(str(error))
+        class Leaky:
+            def __del__(self): raise RuntimeError("in __del__")
+        Leaky()
+        print(sent)
+    """)
+    assert "['in __del__']" in result.stdout, result.stderr
+    assert "Exception ignored" in result.stderr
+
+
+def test_uvloop_task_errors_are_captured() -> None:
+    pytest.importorskip("uvloop")
+    result = run_python("""
+        import asyncio, gc, uvloop, tasalio
+        sent = []
+        c = tasalio.init(key="tsl_sk_x", host="http://h", transport=lambda *a: (202, {}, b"{}"))
+        c._capture = lambda error, *a: sent.append(str(error))
+        async def fail(): raise KeyError("uvloop task")
+        async def main():
+            asyncio.get_running_loop().create_task(fail())
+            await asyncio.sleep(0.01)
+            gc.collect()
+        uvloop.run(main())
+        gc.collect()
+        print(sent)
+    """)
+    assert "'uvloop task'" in result.stdout, result.stderr
+
+
+@needs_fork
+def test_a_child_forked_while_every_lock_is_held_still_sends() -> None:
+    result = run_python("""
+        import os, threading, tasalio
+        from tasalio import _hooks
+        sent = []
+        def transport(method, url, body, headers, timeout):
+            sent.append(url)
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        c = tasalio.init(key="tsl_sk_x", host="http://h", transport=transport)
+        unit = c._begin({}, "GET", 2)
+        c.set_user("parent-user")
+        d = c._dispatcher
+        locks = [tasalio._lock, _hooks._lock, d.lock, d.send_lock, c._sender_lock, c._close_lock]
+        held, go = threading.Event(), threading.Event()
+        def hold():
+            for lock in locks: lock.acquire()
+            held.set(); go.wait()
+            for lock in locks: lock.release()
+        threading.Thread(target=hold, daemon=True).start()
+        held.wait()
+        pid = os.fork()
+        if pid == 0:
+            tasalio.init()
+            c.track("child")
+            ok = c.flush(2000) and c.get_current_scope().user() is None and c.close(2000)
+            os._exit(0 if ok and any(u.endswith("/v1/batch") for u in sent) else 3)
+        go.set()
+        _, status = os.waitpid(pid, 0)
+        print("child", os.waitstatus_to_exitcode(status))
+    """)
+    assert "child 0" in result.stdout, result.stdout + result.stderr
+
+
+def test_serverless_gives_each_call_its_own_scope() -> None:
+    recorder = Recorder()
+    use(client(recorder, flush_interval_ms=600_000))
+    users = []
+
+    @tasalio.serverless
+    def handler(event: dict[str, Any], context: Any) -> None:
+        users.append(tasalio.get_current_scope().user())  # type: ignore[union-attr]
+        tasalio.set_user(event["user"])
+
+    @tasalio.serverless
+    async def async_handler(event: dict[str, Any], context: Any) -> str:
+        tasalio.track("async")
+        return "ok"
+
+    handler({"user": "a"}, None)
+    handler({"user": "b"}, None)
+    assert asyncio.run(async_handler({}, None)) == "ok"
+    assert users == [None, None]
+    assert [e["name"] for e in recorder.items("/v1/batch")] == ["async"]
+
+
+def test_celery_expected_failures_are_not_errors() -> None:
+    celery = pytest.importorskip("celery")
+    import tasalio.celery
+
+    recorder = Recorder()
+    c = client(recorder)
+    app = celery.Celery("t", broker="memory://", backend="cache+memory://")
+    app.conf.task_always_eager = True
+    tasalio.celery.setup(c)
+
+    @app.task(name="jobs.expected", throws=(KeyError,))
+    def expected() -> None:
+        raise KeyError("expected")
+
+    expected.apply()
+    assert c.flush()
+    assert recorder.items("/v1/errors") == []
+    assert [s["status"]["code"] for s in recorder.items("/v1/traces")] == [2]
+
+
+def test_starlette_5xx_from_handlers_and_websocket_errors() -> None:
+    pytest.importorskip("starlette")
+    from starlette.applications import Starlette
+    from starlette.exceptions import HTTPException
+    from starlette.middleware import Middleware
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route, WebSocketRoute
+    from starlette.testclient import TestClient
+
+    from tasalio.fastapi import TasalioMiddleware
+
+    recorder = Recorder()
+    use(client(recorder))
+
+    async def broken(request: Any) -> None:
+        raise HTTPException(503, "upstream down")
+
+    async def gone(request: Any) -> None:
+        raise HTTPException(404)
+
+    async def mapped(request: Any) -> None:
+        raise LookupError("mapped to 500")
+
+    async def socket_fails(ws: Any) -> None:
+        await ws.accept()
+        raise RuntimeError("websocket boom")
+
+    app = Starlette(routes=[Route("/broken", broken), Route("/gone", gone), Route("/mapped", mapped), WebSocketRoute("/ws", socket_fails)],
+                    middleware=[Middleware(TasalioMiddleware)],
+                    exception_handlers={LookupError: lambda request, error: PlainTextResponse("no", 500)})
+    web = TestClient(app, raise_server_exceptions=False)
+    assert [web.get(p).status_code for p in ("/broken", "/gone", "/mapped")] == [503, 404, 500]
+    with pytest.raises(RuntimeError), web.websocket_connect("/ws") as ws:
+        ws.receive_text()
+    assert tasalio.flush()
+    assert sorted(e["exceptions"][0]["value"] for e in recorder.items("/v1/errors")) == ["503: upstream down", "mapped to 500", "websocket boom"]
+
+
+def test_wsgi_file_wrapper_is_handed_back_untouched() -> None:
+    from tasalio.wsgi import TasalioMiddleware
+
+    class FileWrapper:
+        def __init__(self, f: Any, size: int = 8192) -> None:
+            self.f = f
+
+    recorder = Recorder()
+    c = client(recorder)
+    body = FileWrapper(None)
+    app = TasalioMiddleware(lambda environ, start: (start("200 OK", []), body)[1], c)
+    assert app({"REQUEST_METHOD": "GET", "PATH_INFO": "/f", "wsgi.file_wrapper": FileWrapper}, lambda *a: None) is body
+    assert c.flush()
+    assert attrs(recorder.items("/v1/traces")[0])["http.response.status_code"] == 200
+
+
+def test_a_connection_error_still_ends_the_outgoing_span() -> None:
+    import urllib.request
+
+    recorder = Recorder()
+    c = client(recorder)
+    unit = c._begin({}, "GET", 2)
+    with pytest.raises(OSError):
+        urllib.request.urlopen(closed_port() + "/x", timeout=2)
+    unit.finish()
+    assert c.flush()
+    [outgoing] = [s for s in recorder.items("/v1/traces") if s["kind"] == 3]
+    assert outgoing["status"]["code"] == 2
+
+
+def test_proxy_from_the_environment(monkeypatch: Any, ingest: Ingest) -> None:
+    import urllib.parse
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:p%40ss@proxy.local:3128")
+    monkeypatch.setenv("NO_PROXY", "skip.local")
+    assert _proxy(urllib.parse.urlsplit("https://in.example.com")) == ("proxy.local", 3128, "Basic dXNlcjpwQHNz")
+    assert _proxy(urllib.parse.urlsplit("https://skip.local")) is None
+    monkeypatch.setenv("HTTP_PROXY", ingest.url)
+    transport = HttpTransport("http://ingest.invalid", None, lambda *a: None)
+    status, _, _ = transport("POST", "http://ingest.invalid/v1/batch", b'{"batch":[{"name":"via proxy"}]}', {}, 5)
+    assert status == 202 and ingest.items == [{"name": "via proxy"}]
+
+
+def test_ca_certs_from_option_then_environment(monkeypatch: Any, tmp_path: Any) -> None:
+    said: list[str] = []
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "env.pem"))
+    assert HttpTransport("https://h", None, lambda *a: None).ca_certs == str(tmp_path / "env.pem")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "ssl.pem"))
+    assert HttpTransport("https://h", None, lambda *a: None).ca_certs == str(tmp_path / "ssl.pem")
+    transport = HttpTransport("https://h", str(tmp_path / "missing.pem"), lambda *a: said.append(a[2]))
+    assert transport._ssl() is not None and "missing.pem" in said[0]
+
+
+def test_public_api() -> None:
+    import inspect
+
+    assert sorted(tasalio.__all__) == sorted([
+        "SPEC", "VERSION", "Client", "LoggingHandler", "Scope", "Span", "add_breadcrumb", "capture_exception", "capture_message",
+        "check_in", "close", "enter_scope", "flush", "get_client", "get_current_scope", "identify", "init", "logger", "monitor",
+        "register", "reset", "scope_from_request", "serverless", "set_context", "set_tag", "set_tags", "set_traits", "set_user",
+        "shutdown", "start_span", "track", "unregister", "unset_traits", "with_heartbeat", "with_scope",
+    ])
+    public = sorted(n for n in vars(tasalio.Client) if not n.startswith("_"))
+    assert public == ["add_breadcrumb", "capture_exception", "capture_message", "check_in", "close", "enter_scope", "flush",
+                      "get_current_scope", "identify", "register", "reset", "scope_from_request", "set_context", "set_tag",
+                      "set_tags", "set_traits", "set_user", "shutdown", "start_span", "track", "unregister", "unset_traits",
+                      "with_heartbeat", "with_scope"]
+    assert str(inspect.signature(tasalio.init)) == "(options: 'object' = None, **kwargs: 'Any') -> 'Client'"
+    assert str(inspect.signature(tasalio.flush)) == "(timeout_ms: 'object' = None) -> 'bool'"

@@ -58,7 +58,20 @@ def django_views() -> list[Any]:
         tasalio.capture_message("after login")
         return HttpResponse("in")
 
-    return [path("users/<int:pk>/", user), path("boom/", boom), path("missing/", missing), path("login/", sign_in)]
+    def one(request: Any) -> HttpResponse:
+        User.objects.filter(username="nobody").exists()
+        return HttpResponse("one")
+
+    def whoami(request: Any) -> HttpResponse:
+        return HttpResponse(str(request.user.pk))
+
+    def stream(request: Any) -> Any:
+        from django.http import StreamingHttpResponse
+
+        return StreamingHttpResponse(iter(["a", "b"]))
+
+    return [path("users/<int:pk>/", user), path("boom/", boom), path("missing/", missing), path("login/", sign_in),
+            path("one/", one), path("whoami/", whoami), path("stream/", stream)]
 
 
 urlpatterns: list[Any] = []
@@ -98,6 +111,33 @@ def test_django() -> None:
     assert {"user_id": "1", "device_id": "d2"}.items() <= next(i for i in r.items("/v1/batch", "identify") if i.get("device_id") == "d2").items()
     log = r.items("/v1/logs")[0]
     assert log["traceId"] == spans["GET /users/<int:pk>/"]["traceId"]
+
+
+def test_django_loads_no_user_the_view_did_not() -> None:
+    pytest.importorskip("django")
+    django_setup()
+    urlpatterns[:] = django_views()
+    from django.contrib.auth.models import User
+    from django.core.management import call_command
+    from django.db import connection
+    from django.test import Client
+    from django.test.utils import CaptureQueriesContext
+
+    call_command("migrate", verbosity=0)
+    web = Client()
+    web.force_login(User.objects.get_or_create(username="bob")[0])
+    with CaptureQueriesContext(connection) as queries:
+        assert web.get("/one/").status_code == 200
+    assert len(queries) == 1, [q["sql"] for q in queries]
+    assert web.get("/whoami/").status_code == 200
+    response = web.get("/stream/")
+    assert b"".join(response.streaming_content) == b"ab"
+    response.close()
+    assert tasalio.flush()
+    spans = {s["name"]: s for s in django_recorder.items("/v1/traces") if s["kind"] == 2}
+    bob = str(User.objects.get(username="bob").pk)
+    assert "user.id" not in attrs(spans["GET /one/"]) and attrs(spans["GET /whoami/"])["user.id"] == bob
+    assert attrs(spans["GET /stream/"])["http.response.status_code"] == 200
 
 
 def test_flask() -> None:

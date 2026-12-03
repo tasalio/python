@@ -17,7 +17,7 @@ import pytest
 from helpers import Recorder, attrs, client
 
 import tasalio
-from tasalio._transport import urllib_transport
+from tasalio._transport import HttpTransport
 
 
 @pytest.fixture
@@ -25,9 +25,12 @@ def local_server() -> Iterator[tuple[str, list[dict[str, str]]]]:
     seen: list[dict[str, str]] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self) -> None:
-            seen.append({k.lower(): v for k, v in self.headers.items()})
+            seen.append({**{k.lower(): v for k, v in self.headers.items()}, "port": str(self.client_address[1])})
             self.send_response(503 if self.path == "/down" else 200)
+            self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
 
@@ -51,7 +54,7 @@ def test_outgoing_requests_are_traced_and_carry_identity_only_to_targets(local_s
     base, seen = local_server
     recorder = Recorder()
     c = client(recorder, disabled_integrations=["logging", "excepthook", "threading", "asyncio", "atexit"], trace_propagation_targets=["127.0.0.1"])
-    unit = c.begin({"baggage": "tasalio.device_id=d9"}, "GET", 2, method="GET")
+    unit = c._begin({"baggage": "tasalio.device_id=d9"}, "GET", 2, method="GET")
     urllib.request.urlopen(base + "/a?secret=1").read()
     requests.get(base + "/b")
     httpx.get(base + "/c")
@@ -76,16 +79,19 @@ async def _httpx_async(httpx: Any, url: str) -> None:
 def test_no_identity_leaves_for_hosts_that_are_not_targets(local_server: Any) -> None:
     base, seen = local_server
     c = client(Recorder())
-    unit = c.begin({"baggage": "tasalio.device_id=d9"}, "GET", 2)
+    unit = c._begin({"baggage": "tasalio.device_id=d9"}, "GET", 2)
     urllib.request.urlopen(base + "/x").read()
     unit.finish()
     assert "baggage" not in seen[0] and "traceparent" not in seen[0]
 
 
-def test_urllib_adds_no_headers_of_its_own(local_server: Any) -> None:
+def test_transport_adds_no_headers_of_its_own_and_keeps_the_connection(local_server: Any) -> None:
     base, seen = local_server
-    urllib_transport("GET", base + "/v1/config", b"", {"X-Tasalio-Key": "k"}, 5)
-    assert set(seen[0]) - {"host", "accept-encoding", "connection"} == {"x-tasalio-key"}
+    transport = HttpTransport(base, None, lambda *a: None)
+    for _ in range(3):
+        assert transport("GET", base + "/v1/config", b"", {"X-Tasalio-Key": "k"}, 5)[0] == 200
+    assert set(seen[0]) - {"host", "accept-encoding", "port"} == {"x-tasalio-key"}
+    assert len({h["port"] for h in seen}) == 1
 
 
 def test_every_request_names_the_sdk_in_user_agent() -> None:
@@ -105,7 +111,7 @@ def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, mon
     base, _ = local_server
     c = client(Recorder())
     monkeypatch.setattr(c, "_outgoing_start", lambda *a: (_ for _ in ()).throw(RuntimeError("broken")))
-    unit = c.begin({}, "GET", 2)
+    unit = c._begin({}, "GET", 2)
     assert urllib.request.urlopen(base + "/x").read() == b"ok"
     unit.finish()
 
