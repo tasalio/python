@@ -36,7 +36,7 @@ jobs:
       - run: mypy
       - run: pip install build && python -m build
 
-  spec-and-e2e:
+  spec:
     # tasalio/spec is private: this job needs a SPEC_TOKEN secret with read access to it.
     runs-on: ubuntu-latest
     env:
@@ -44,16 +44,58 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - if: env.HAS_SPEC_TOKEN != 'true'
-        run: echo "::warning::SPEC_TOKEN is not set, so the spec copy check and the e2e apps were skipped"
+        run: echo "::warning::SPEC_TOKEN is not set, so the spec copy check was skipped"
       - if: env.HAS_SPEC_TOKEN == 'true'
         uses: actions/checkout@v5
         with: {repository: tasalio/spec, path: .spec, token: "${{ secrets.SPEC_TOKEN }}"}
       - if: env.HAS_SPEC_TOKEN == 'true'
         run: .spec/bin/sync --check .
-      - if: env.HAS_SPEC_TOKEN == 'true'
-        uses: actions/setup-node@v5
-        with: {node-version: 22}
-      - name: Django, FastAPI, Flask (gevent) and Celery worker and beat against the mock ingest
-        if: env.HAS_SPEC_TOKEN == 'true'
-        run: python3 e2e/run.py
-        env: {TASALIO_SPEC_DIR: .spec}
+
+  sdk-apps-plan:
+    runs-on: ubuntu-latest
+    env:
+      HAS_APP: ${{ secrets.TASALIO_CI_APP_KEY != '' }}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - if: env.HAS_APP != 'true'
+        run: echo "::warning::No TASALIO_CI_APP_ID / TASALIO_CI_APP_KEY secrets, so the sdk-apps end-to-end apps did not run."
+      - if: env.HAS_APP == 'true'
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - if: env.HAS_APP == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - id: plan
+        run: echo "matrix=$([ "$HAS_APP" = true ] && bin/plan --sdk python || echo '{"include":[]}')" >> "$GITHUB_OUTPUT"
+
+  sdk-apps:
+    needs: sdk-apps-plan
+    if: needs.sdk-apps-plan.outputs.matrix != '{"include":[]}'
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sdk-apps-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: sdk, persist-credentials: false }
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, path: sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: sdk-apps/bin/run "$APP" --from sdk --versions min,latest
+        env: { APP: "${{ matrix.app }}" }
