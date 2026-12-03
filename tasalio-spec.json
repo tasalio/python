@@ -1,0 +1,30 @@
+{
+  "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
+  "spec": "1.0.0",
+  "lib": "tasalio-python",
+  "runtimes": [
+    "server"
+  ],
+  "capabilities": [
+    "common",
+    "server",
+    "otlp",
+    "heartbeats",
+    "config"
+  ],
+  "skipped": {
+    "V8 / Chrome": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "V8 with async and constructor frames": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "Firefox / Gecko": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "Safari / WebKit keeps its special frame names": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "node_modules is not the customer's code": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "extension frames are not in-app": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "native and anonymous frames carry no location and are dropped": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "an empty stack yields no frames rather than a fabricated one": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "a header line alone is not a frame": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "Node with async frames, a file URL and the async separator": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "a webpack (error: \u2026) wrapper is unwrapped": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "a recursion is collapsed to one copy of its cycle": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "globals that cannot be patched": "Python cannot freeze the stdlib classes the SDK patches; a patch that fails is covered by tests/test_core.py"
+  }
+}

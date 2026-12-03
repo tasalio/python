@@ -1,0 +1,465 @@
+from __future__ import annotations
+
+import contextvars
+import email.utils
+import gzip
+import json
+import random
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+Transport = Callable[[str, str, bytes, Mapping[str, str], float], "tuple[int, Mapping[str, str], bytes]"]
+Say = Callable[[str, str, str], None]
+
+MAX_REQUEST_BYTES = 5 * 1024 * 1024 - 64 * 1024
+MONTHLY_HOLD = 6 * 3600.0
+MAX_ATTEMPTS = 10
+PENDING, ACCEPTED, FAILED = 0, 1, 2
+
+# Set while the SDK itself is sending, so the outgoing-request instrumentation leaves it alone.
+sending: contextvars.ContextVar[bool] = contextvars.ContextVar("tasalio_sending", default=False)
+
+
+@dataclass(frozen=True)
+class Stream:
+    path: str
+    categories: tuple[str, ...]
+    max_items: int
+    otlp: bool = False
+
+
+ERRORS = Stream("/v1/errors", ("error",), 50)
+EVENTS = Stream("/v1/batch", ("event", "identify"), 1000)
+LOGS = Stream("/v1/logs", ("log",), 1000, otlp=True)
+SPANS = Stream("/v1/traces", ("span",), 1000, otlp=True)
+STREAMS = (ERRORS, EVENTS, LOGS, SPANS)
+
+
+class Entry:
+    __slots__ = ("attempts", "category", "json", "state")
+
+    def __init__(self, json_text: str, category: str) -> None:
+        self.json = json_text
+        self.category = category
+        self.attempts = 0
+        self.state = PENDING
+
+
+@dataclass
+class Decision:
+    action: str
+    wait: float = 0.0
+    code: str = ""
+    categories: list[str] = field(default_factory=list)
+    billing: bool = False
+
+
+def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = False, now: float | None = None) -> Decision:
+    """responses.json as a function: what to do with one answer from ingest."""
+    if status == 0:
+        return Decision("retry", code="network")
+    payload = body if isinstance(body, dict) else {}
+    code = str(payload.get("error") or payload.get("message") or "") or f"http_{status}"
+    retry_after = parse_retry_after(_header(headers, "retry-after"), now)
+    if 200 <= status < 300:
+        return Decision("drop", code="ok")
+    if 300 <= status < 400:
+        return Decision("shutdown", code="redirect")
+    if status == 400:
+        return Decision("degrade" if "gzip" in code.lower() else "drop", code=code)
+    if status in (401, 403):
+        return Decision("shutdown", code=code)
+    if status == 413:
+        return Decision("split", code=code)
+    if status == 429:
+        billing = code in ("monthly_cap_exceeded", "monthly_error_cap_exceeded")
+        seconds, named = parse_categories(_header(headers, "x-ratelimit-categories"))
+        wait = seconds if seconds > 0 else retry_after
+        if billing:
+            wait = min(wait, MONTHLY_HOLD) if wait > 0 else MONTHLY_HOLD
+        return Decision("hold", wait, code, named, billing)
+    if otlp and status not in (502, 503, 504) and status < 500:
+        return Decision("drop", code=code)
+    if 400 <= status < 500:
+        return Decision("drop", code=code)
+    return Decision("retry", retry_after if retry_after > 0 else (10.0 if status == 503 else 0.0), code)
+
+
+def hold_categories(endpoint: tuple[str, ...], named: list[str]) -> list[str]:
+    narrowed = [c for c in endpoint if c in named]
+    return narrowed or list(endpoint)
+
+
+def parse_retry_after(value: str | None, now: float | None = None) -> float:
+    if not value or not value.strip():
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        at = email.utils.parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+    return max(0.0, float(int(at - (time.time() if now is None else now) + 0.999)))
+
+
+def parse_categories(value: str | None) -> tuple[float, list[str]]:
+    if not value or not value.strip():
+        return 0.0, []
+    seconds, _, names = value.partition(":")
+    try:
+        wait = max(0.0, float(seconds)) if seconds.strip() else 0.0
+    except ValueError:
+        wait = 0.0
+    return wait, [n.strip() for n in names.split(";") if n.strip()]
+
+
+def _header(headers: Mapping[str, str], name: str) -> str | None:
+    for key, value in headers.items():
+        if key.lower() == name:
+            return value
+    return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def urllib_transport(method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> tuple[int, Mapping[str, str], bytes]:
+    request = urllib.request.Request(url, data=body if method == "POST" else None, headers=dict(headers), method=method)
+    try:
+        with _opener.open(request, timeout=timeout) as response:
+            return response.status, dict(response.headers), response.read(65536)
+    except urllib.error.HTTPError as error:
+        return error.code, dict(error.headers or {}), error.read(65536) if error.fp else b""
+
+
+class Dispatcher:
+    """Queues per endpoint and the one send loop. Every send goes through drain(), one at a time."""
+
+    def __init__(self, host: str, key: str, transport: Transport, say: Say, max_queue: int, flush_at: int,
+                 request_timeout: float, context: dict[str, Any], resource: dict[str, Any], wake: Callable[[], None]) -> None:
+        self.host = host.rstrip("/")
+        self.key = key
+        self.transport = transport
+        self.say = say
+        self.max_queue = max_queue
+        self.flush_at = flush_at
+        self.request_timeout = request_timeout
+        self.context = json.dumps(context, separators=(",", ":"))
+        self.resource = json.dumps({"attributes": otlp_attributes(resource)}, separators=(",", ":"))
+        self.wake = wake
+        self.gzip = True
+        self.stopped = False
+        self.off: set[Stream] = set()
+        self.reset()
+
+    def reset(self) -> None:
+        self.lock = threading.Lock()
+        self.send_lock = threading.Lock()
+        self.queues: dict[Stream, list[Entry]] = {s: [] for s in STREAMS}
+        self.reports: Counter[tuple[str, str]] = Counter()
+        self.until: dict[str, float] = {}
+        self.strikes: dict[str, int] = {}
+        self.retrying: set[Stream] = set()
+
+    def count(self, reason: str, category: str, n: int = 1) -> None:
+        self.reports[(reason, category)] += n
+
+    def pending(self) -> int:
+        return sum(len(q) for q in self.queues.values())
+
+    def enqueue(self, stream: Stream, entry: Entry) -> bool:
+        with self.lock:
+            if self.stopped or stream in self.off:
+                return False
+            queue = self.queues[stream]
+            queue.append(entry)
+            if stream in (ERRORS, EVENTS):
+                events, errors = self.queues[EVENTS], self.queues[ERRORS]
+                while len(events) + len(errors) > self.max_queue:
+                    self._overflow(events if events else errors)
+            elif len(queue) > self.max_queue:
+                self._overflow(queue)
+            full = len(queue) >= self.flush_at
+        if full:
+            self.wake()
+        return True
+
+    def _overflow(self, queue: list[Entry]) -> None:
+        victim = queue.pop(0)
+        victim.state = FAILED
+        self.count("queue_overflow", victim.category)
+
+    def abandon(self, reason: str) -> None:
+        with self.lock:
+            for queue in self.queues.values():
+                for entry in queue:
+                    entry.state = FAILED
+                    self.count(reason, entry.category)
+                queue.clear()
+
+    def held(self, stream: Stream) -> bool:
+        now = time.monotonic()
+        return any(self.until.get(c, 0.0) > now for c in stream.categories)
+
+    def drain(self, deadline: float) -> bool:
+        """Send what is queued now. True when every one of those records was accepted."""
+        if not self.send_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        try:
+            if self.stopped:
+                return False
+            with self.lock:
+                owed = {id(e): e for q in self.queues.values() for e in q}
+            reported = False
+            for stream in STREAMS:
+                reported |= self._drain_stream(stream, owed, deadline)
+            if self.reports and not reported and not self.stopped and not self.held(EVENTS):
+                self._send_report(deadline)
+            return not self.stopped and all(e.state == ACCEPTED for e in owed.values())
+        finally:
+            self.send_lock.release()
+
+    def _drain_stream(self, stream: Stream, owed: dict[int, Entry], deadline: float) -> bool:
+        limit = stream.max_items
+        reported = False
+        while not self.stopped and time.monotonic() < deadline:
+            if self.held(stream):
+                wait = max(self.until.get(c, 0.0) for c in stream.categories) - time.monotonic()
+                if stream in self.retrying and wait < deadline - time.monotonic():
+                    time.sleep(max(0.0, wait))
+                    continue
+                break
+            chunk = self._take(stream, owed, limit)
+            if not chunk:
+                break
+            reported |= not stream.otlp
+            outcome = self._send_chunk(stream, chunk, deadline)
+            if outcome == "split":
+                limit = max(1, len(chunk) // 2)
+            elif outcome == "stop":
+                break
+            else:
+                limit = stream.max_items
+        return reported
+
+    def _take(self, stream: Stream, owed: dict[int, Entry], limit: int) -> list[Entry]:
+        with self.lock:
+            queue = self.queues[stream]
+            chunk: list[Entry] = []
+            size = 0
+            for entry in queue:
+                if len(chunk) >= limit or (chunk and size + len(entry.json) > MAX_REQUEST_BYTES):
+                    break
+                if id(entry) in owed:
+                    chunk.append(entry)
+                    size += len(entry.json)
+            taken = {id(e) for e in chunk}
+            queue[:] = [e for e in queue if id(e) not in taken]
+            return chunk
+
+    def _put_back(self, stream: Stream, chunk: list[Entry]) -> None:
+        with self.lock:
+            self.queues[stream][0:0] = chunk
+
+    def _finish(self, chunk: list[Entry], state: int, reason: str | None = None) -> None:
+        for entry in chunk:
+            entry.state = state
+            if reason:
+                self.count(reason, entry.category)
+
+    def _send_chunk(self, stream: Stream, chunk: list[Entry], deadline: float) -> str:
+        body, taken = self._build(stream, chunk)
+        use_gzip = self.gzip
+        while True:
+            status, headers, raw = self._send(stream.path, body, use_gzip, deadline)
+            answer = _json(raw)
+            decision = decide(status, answer, headers, stream.otlp)
+            action = decision.action
+            if action == "degrade" and use_gzip:
+                self.say("warn", "gzip", "the server could not inflate a compressed request; sending uncompressed from now on")
+                self.gzip = use_gzip = False
+                continue
+            self.retrying.discard(stream)
+            if action == "drop" and decision.code == "ok":
+                self._succeeded(stream)
+                self._commit(taken)
+                rejected = self._diagnose(stream, chunk, answer)
+                for i, entry in enumerate(chunk):
+                    entry.state = FAILED if i in rejected else ACCEPTED
+                    if i in rejected:
+                        self.count("invalid", entry.category)
+                return "done"
+            if action in ("drop", "degrade"):
+                self._succeeded(stream)
+                self.say("warn", f"refused:{stream.path}", f"ingest refused a {stream.path} request ({decision.code}); {len(chunk)} record(s) dropped")
+                self._finish(chunk, FAILED, "invalid")
+                return "done"
+            if action == "shutdown":
+                if stream.otlp:
+                    self.off.add(stream)
+                    self.say("error", f"otlp:{stream.path}",
+                             f"ingest refused {stream.path} ({decision.code}); it needs the project's secret key (tsl_sk_). Not sent again")
+                    self._finish(chunk, FAILED, "invalid")
+                    return "done"
+                self.stopped = True
+                if decision.code == "redirect":
+                    self._put_back(stream, chunk)
+                    self.say("error", "redirect", f"ingest answered with a redirect ({status}); it was not followed and nothing more is sent. "
+                             "Point host at the ingest address itself")
+                else:
+                    self._finish(chunk, FAILED, "send_error")
+                    self.abandon("send_error")
+                    self.say("error", "key", f"the key was refused ({decision.code}); nothing more is sent")
+                return "stop"
+            if action == "split":
+                if len(chunk) == 1:
+                    self.say("warn", "too_large", f"dropped one {stream.path} record the server refused as too large")
+                    self._finish(chunk, FAILED, "invalid")
+                    return "done"
+                self._put_back(stream, chunk)
+                return "split"
+            if action == "hold":
+                held = hold_categories(stream.categories, decision.categories)
+                self._hold(held, decision.wait if decision.wait > 0 else self._schedule(held[0]))
+                if decision.billing:
+                    self.say("error", "billing", f"the monthly cap was reached ({decision.code}); sending pauses and is tried again at most every six hours")
+                else:
+                    self.say("debug", f"hold:{stream.path}", f"rate limited on {stream.path} ({decision.code}); holding {', '.join(held)}")
+                self._put_back(stream, chunk)
+                return "hold"
+            attempts = 0
+            for entry in chunk:
+                entry.attempts += 1
+                attempts = max(attempts, entry.attempts)
+            if attempts >= MAX_ATTEMPTS:
+                self.say("warn", f"gave_up:{stream.path}", f"{len(chunk)} record(s) dropped after {attempts} failed attempts ({decision.code})")
+                self._finish(chunk, FAILED, "send_error")
+                self._succeeded(stream)
+                return "done"
+            self._hold(list(stream.categories), max(decision.wait, self._schedule(stream.categories[0])))
+            self.retrying.add(stream)
+            self.say("debug", f"retry:{stream.path}", f"{stream.path} failed ({decision.code}); retrying later")
+            self._put_back(stream, chunk)
+            return "retry"
+
+    def _schedule(self, category: str) -> float:
+        strikes = self.strikes.get(category, 0)
+        raw = min(1800.0, 1.0 * 2 ** max(0, strikes - 1))
+        return float(max(0.5, raw + (random.random() - 0.5) * raw))
+
+    def _hold(self, categories: list[str], seconds: float) -> None:
+        until = time.monotonic() + min(seconds, MONTHLY_HOLD)
+        for category in categories:
+            self.strikes[category] = self.strikes.get(category, 0) + 1
+            self.until[category] = max(self.until.get(category, 0.0), until)
+
+    def _succeeded(self, stream: Stream) -> None:
+        for category in stream.categories:
+            self.strikes.pop(category, None)
+            self.until.pop(category, None)
+
+    def _diagnose(self, stream: Stream, chunk: list[Entry], answer: Any) -> set[int]:
+        if not isinstance(answer, dict):
+            return set()
+        for key in ("traits_dropped", "identify_ignored", "suppressed", "capped"):
+            if answer.get(key):
+                self.say("warn", f"server:{key}", f"ingest reported {key}: {json.dumps(answer[key])[:500]}")
+        errors = answer.get("errors")
+        if not isinstance(errors, list) or not errors:
+            return set()
+        positions = [i for i, e in enumerate(chunk) if e.category != "identify"]
+        rejected = set()
+        for item in errors:
+            index = item.get("index") if isinstance(item, dict) else None
+            if isinstance(index, int) and 0 <= index < len(positions):
+                rejected.add(positions[index])
+        self.say("warn", f"server:errors:{stream.path}", f"ingest rejected {len(errors)} record(s): {json.dumps(errors)[:500]}")
+        return rejected
+
+    def _build(self, stream: Stream, chunk: list[Entry]) -> tuple[bytes, Counter[tuple[str, str]]]:
+        items = [e.json for e in chunk if e.category != "identify"]
+        if stream is LOGS:
+            text = f'{{"resourceLogs":[{{"resource":{self.resource},"scopeLogs":[{{"scope":{SCOPE},"logRecords":[{",".join(items)}]}}]}}]}}'
+            return text.encode(), Counter()
+        if stream is SPANS:
+            text = f'{{"resourceSpans":[{{"resource":{self.resource},"scopeSpans":[{{"scope":{SCOPE},"spans":[{",".join(items)}]}}]}}]}}'
+            return text.encode(), Counter()
+        parts = [f'"{"errors" if stream is ERRORS else "batch"}":[{",".join(items)}]']
+        identify = [e.json for e in chunk if e.category == "identify"]
+        if identify:
+            parts.append(f'"identify":[{",".join(identify)}]')
+        parts.append(f'"context":{self.context}')
+        taken = Counter(self.reports)
+        if taken:
+            discarded = [{"reason": r, "category": c, "quantity": n} for (r, c), n in taken.items()]
+            parts.append('"client_report":' + json.dumps({"discarded": discarded}, separators=(",", ":")))
+        return ("{" + ",".join(parts) + "}").encode(), taken
+
+    def _commit(self, taken: Counter[tuple[str, str]]) -> None:
+        self.reports.subtract(taken)
+        for key in [k for k, n in self.reports.items() if n <= 0]:
+            del self.reports[key]
+
+    def _send_report(self, deadline: float) -> None:
+        body, taken = self._build(EVENTS, [])
+        status, _, _ = self._send(EVENTS.path, body, self.gzip, deadline)
+        if 200 <= status < 300:
+            self._commit(taken)
+
+    def _send(self, path: str, body: bytes, use_gzip: bool, deadline: float) -> tuple[int, Mapping[str, str], bytes]:
+        headers = {"Content-Type": "application/json", "X-Tasalio-Key": self.key}
+        if use_gzip and len(body) > 1024:
+            body = gzip.compress(body, 6)
+            headers["Content-Encoding"] = "gzip"
+        timeout = max(0.05, min(self.request_timeout, deadline - time.monotonic()))
+        token = sending.set(True)
+        try:
+            status, response_headers, raw = self.transport("POST", self.host + path, body, headers, timeout)
+            self.say("debug", f"status:{path}:{status}", f"{path} answered {status}")
+            return int(status), response_headers or {}, raw or b""
+        except Exception as error:
+            self.say("debug", f"network:{path}", f"{path} failed: {error!r}")
+            return 0, {}, b""
+        finally:
+            sending.reset(token)
+
+
+SCOPE = '{"name":"tasalio-python"}'
+
+
+def _json(raw: bytes) -> Any:
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def otlp_value(value: Any) -> dict[str, Any]:
+    if isinstance(value, bool):
+        return {"boolValue": value}
+    if isinstance(value, int):
+        return {"intValue": str(value)}
+    if isinstance(value, float):
+        return {"doubleValue": value}
+    if isinstance(value, (list, tuple)):
+        return {"arrayValue": {"values": [otlp_value(v) for v in value]}}
+    if isinstance(value, dict):
+        return {"kvlistValue": {"values": otlp_attributes(value)}}
+    return {"stringValue": value if isinstance(value, str) else str(value)}
+
+
+def otlp_attributes(attributes: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [{"key": k, "value": otlp_value(v)} for k, v in attributes.items() if v is not None]
