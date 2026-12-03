@@ -10,8 +10,8 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: {python-version: "${{ matrix.python }}"}
       - run: pip install -e ".[django,fastapi,flask,celery,otel]" pytest httpx requests loguru opentelemetry-instrumentation-requests
       - run: pytest -q
@@ -19,8 +19,8 @@ jobs:
   gevent:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
       - run: pip install -e . pytest gevent httpx requests
       - run: python -c "from gevent import monkey; monkey.patch_all(); import pytest, sys; sys.exit(pytest.main(['-q', 'tests/test_spec.py', 'tests/test_core.py']))"
@@ -28,10 +28,10 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
-      - run: pip install -e ".[django,fastapi,flask,celery,otel]" ruff mypy django-stubs celery-types
+      - run: pip install -e ".[django,fastapi,flask,celery,otel]" ruff mypy django-stubs celery-types httpx loguru
       - run: ruff check tasalio tests
       - run: mypy
       - run: pip install build && python -m build
@@ -42,16 +42,16 @@ jobs:
     env:
       HAS_SPEC_TOKEN: ${{ secrets.SPEC_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - if: env.HAS_SPEC_TOKEN != 'true'
         run: echo "::warning::SPEC_TOKEN is not set, so the spec copy check and the e2e apps were skipped"
       - if: env.HAS_SPEC_TOKEN == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with: {repository: tasalio/spec, path: .spec, token: "${{ secrets.SPEC_TOKEN }}"}
       - if: env.HAS_SPEC_TOKEN == 'true'
         run: .spec/bin/sync --check .
       - if: env.HAS_SPEC_TOKEN == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with: {node-version: 22}
       - name: Django, FastAPI, Flask (gevent) and Celery worker and beat against the mock ingest
         if: env.HAS_SPEC_TOKEN == 'true'
