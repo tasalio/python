@@ -357,6 +357,7 @@ class Client:
 
     def _apply_config(self, body: dict[str, Any]) -> None:
         minimum = body.get("min_sdk_version")
+        minimum = minimum.get("tasalio-python") if isinstance(minimum, dict) else None
         if isinstance(minimum, str) and _version(VERSION) < _version(minimum):
             self._say("warn", "min_sdk_version", f"the server needs tasalio {minimum} or later; this is {VERSION}, so nothing is sent. Upgrade the package")
             self._turn_off()

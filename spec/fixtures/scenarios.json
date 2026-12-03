@@ -273,7 +273,7 @@
         }
       ],
       "options": {
-        "shutdownTimeout": 200
+        "shutdownTimeoutMs": 200
       },
       "steps": [
         {
@@ -1228,7 +1228,7 @@
       "capability": "server",
       "options": {
         "enabled": false,
-        "writeKey": null
+        "key": null
       },
       "steps": [
         {

@@ -55,7 +55,7 @@ class Script:
         path = parts.path.rstrip("/")
         if path == "/v1/config":
             status = self.config_status or 200
-            return status, {"Cache-Control": "max-age=60"}, json.dumps(self.config or {}).encode()
+            return status, {"Cache-Control": "max-age=60"}, json.dumps(self.config or {}).replace('"$lib"', '"tasalio-python"').encode()
         if headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
         text = body.decode("utf-8", "replace")
@@ -186,7 +186,7 @@ def snake(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-OPTION_NAMES = {"writeKey": "key", "shutdownTimeout": "shutdown_timeout_ms", "flushInterval": "flush_interval_ms"}
+OPTION_NAMES = {"flushInterval": "flush_interval_ms"}
 ID_KEYS = {"userId": "user_id", "deviceId": "device_id", "sessionId": "session_id"}
 
 
