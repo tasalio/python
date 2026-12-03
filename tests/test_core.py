@@ -116,6 +116,7 @@ def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, mon
     unit.finish()
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this platform")
 def test_sender_restarts_in_a_forked_child() -> None:
     result = run_python("""
         import json, os, tasalio

@@ -47,7 +47,7 @@ class Ingest:
                 body = json.loads(raw) if raw else {}
                 mode = ingest.mode
                 if mode == "reset":
-                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
                     self.close_connection = True
                     return
                 if mode == "garbage":
@@ -500,3 +500,34 @@ def test_public_api() -> None:
                       "with_heartbeat", "with_scope"]
     assert str(inspect.signature(tasalio.init)) == "(options: 'object' = None, **kwargs: 'Any') -> 'Client'"
     assert str(inspect.signature(tasalio.flush)) == "(timeout_ms: 'object' = None) -> 'bool'"
+
+
+@needs_fork
+def test_gevent_worker_forked_from_a_preloaded_master() -> None:
+    pytest.importorskip("gevent")
+    result = run_python("""
+        import os, time, gevent, tasalio
+        sent = []
+        def transport(method, url, body, headers, timeout):
+            time.sleep(0.05)
+            sent.append(url)
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        c = tasalio.init(key="tsl_sk_x", host="http://h", transport=transport, flush_at=1)
+        c.track("master")
+        pid = os.fork()
+        if pid == 0:
+            from gevent import monkey; monkey.patch_all()
+            ticks = []
+            def tick():
+                for _ in range(20): ticks.append(time.monotonic()); gevent.sleep(0.01)
+            def work():
+                for i in range(5): c.track("worker")
+                return c.flush(3000)
+            t, w = gevent.spawn(tick), gevent.spawn(work)
+            gevent.joinall([t, w], timeout=5)
+            gaps = max(b - a for a, b in zip(ticks, ticks[1:]))
+            os._exit(0 if w.value and len(ticks) == 20 and gaps < 0.5 else 3)
+        _, status = os.waitpid(pid, 0)
+        print("child", os.waitstatus_to_exitcode(status))
+    """)
+    assert "child 0" in result.stdout, result.stdout + result.stderr
