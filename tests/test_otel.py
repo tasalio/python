@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import textwrap
+
+
+def test_otel_setup_exports_spans_with_identity() -> None:
+    code = textwrap.dedent("""
+        import gzip, json, threading, http.server, requests, tasalio, tasalio.otel
+        from opentelemetry import trace
+        sent = []
+        def transport(method, url, body, headers, timeout):
+            if headers.get("Content-Encoding") == "gzip": body = gzip.decompress(body)
+            sent.append((url, json.loads(body) if body else None))
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+            def log_message(self, *a): pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        c = tasalio.init(key="tsl_sk_x", host="https://h", transport=transport, default_integrations=False, integrations=[])
+        assert tasalio.otel.setup()
+        unit = c.begin({"baggage": "tasalio.device_id=d5"}, "GET", 2)
+        with trace.get_tracer("app").start_as_current_span("handler") as span:
+            c.set_user("u5")
+            requests.get(f"http://127.0.0.1:{server.server_address[1]}/x")
+            c.capture_message("inside")
+            otel_trace = format(span.get_span_context().trace_id, "032x")
+        c.start_span("own", lambda: None)
+        unit.finish()
+        c.flush()
+        spans = [s for u, b in sent if u.endswith("/v1/traces") for rs in b["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]
+        errors = [e for u, b in sent if u.endswith("/v1/errors") for e in b["errors"]]
+        names = sorted(s["name"] for s in spans)
+        handler = next(s for s in spans if s["name"] == "handler")
+        identity = {a["key"]: a["value"]["stringValue"] for a in handler["attributes"] if a["key"].endswith(".id")}
+        print(json.dumps({"names": names, "identity": identity, "trace": errors[0]["trace_id"] == otel_trace}))
+    """)
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    out = result.stdout.strip().splitlines()[-1]
+    assert out == '{"names": ["GET", "handler", "own"], "identity": {"device.id": "d5"}, "trace": true}', out + result.stderr

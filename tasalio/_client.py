@@ -58,6 +58,13 @@ class Unit:
         self.status: int | None = None
         self.route: str | None = None
         self._tokens = (client._scope_var.set(scope), client._span_var.set(span))
+        self._annotate()
+
+    def _annotate(self) -> None:
+        if self.client._otel_tracer is not None:
+            from .otel import annotate
+
+            annotate(self.client)
 
     def set_route(self, route: str | None) -> None:
         if route:
@@ -68,6 +75,7 @@ class Unit:
 
     def finish(self, error: BaseException | None = None) -> None:
         try:
+            self._annotate()
             if self.status is not None:
                 self.span.attributes["http.response.status_code"] = self.status
                 if self.status >= 500:
@@ -290,7 +298,7 @@ class Client:
         if os.getpid() != self._pid:
             self._after_fork()
         thread = self._thread
-        if (thread is not None and thread.is_alive()) or self._closed:
+        if (thread is not None and thread.is_alive()) or self._closed or sys.is_finalizing():
             return
         with self._sender_lock:
             if self._thread is None or not self._thread.is_alive():
@@ -708,8 +716,8 @@ class Client:
         context_block = dict(scope.context)
         if opts.get("context") is not None:
             context_block.update(self._norm.props(opts["context"]))
-        if scope.route:
-            context_block["$route"] = scope.route
+        if scope.current_route():
+            context_block["$route"] = scope.current_route()
         if error is not None and _errors.notes(error):
             context_block["notes"] = _errors.notes(error)
         tags = dict(scope.tags)
@@ -780,7 +788,8 @@ class Client:
         if not ok:
             self._count("invalid", "event")
             return
-        context: dict[str, Any] = {"$route": scope.route} if scope.route else {}
+        route = scope.current_route()
+        context: dict[str, Any] = {"$route": route} if route else {}
         payload = {**scope.registered, **self._norm.props(properties)}
         room = MAX_PROPERTIES - self._context_size - len(context)
         if len(payload) > room:

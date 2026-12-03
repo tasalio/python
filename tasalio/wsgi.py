@@ -46,7 +46,9 @@ def begin(client: Client | None, environ: dict[str, Any]) -> Unit | None:
         host = headers.get("host") or str(environ.get("SERVER_NAME", ""))
         url = f"{environ.get('wsgi.url_scheme', 'http')}://{host}{path}"
         attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-        return client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+        unit = client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+        environ["tasalio.unit"] = unit
+        return unit
     except Exception:
         return None
 
@@ -75,6 +77,7 @@ class _Body:
         except BaseException as error:
             end(self.unit, error)
             raise
+        end(self.unit, None)
 
     def close(self) -> None:
         try:

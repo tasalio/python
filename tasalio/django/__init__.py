@@ -1,0 +1,182 @@
+"""Django: add "tasalio.django" to INSTALLED_APPS. Options come from settings.TASALIO and TASALIO_* env vars.
+
+The app inserts TasalioMiddleware first in MIDDLEWARE, captures what Django reports through
+got_request_exception, puts request.user on errors, links a login to the visitor's device, and
+traces ORM queries.
+"""
+from __future__ import annotations
+
+import re
+import sys
+from typing import Any
+
+from .._client import Client, Unit
+from .._scope import CLIENT, SERVER
+
+__all__ = ["TasalioMiddleware"]
+
+MIDDLEWARE = "tasalio.django.TasalioMiddleware"
+
+
+class TasalioMiddleware:
+    sync_capable = True
+    async_capable = True
+
+    def __init__(self, get_response: Any) -> None:
+        from asgiref.sync import iscoroutinefunction, markcoroutinefunction
+
+        self.get_response = get_response
+        self.is_async = iscoroutinefunction(get_response)
+        if self.is_async:
+            markcoroutinefunction(self)
+
+    def __call__(self, request: Any) -> Any:
+        if self.is_async:
+            return self._async_call(request)
+        unit = _begin(request)
+        if unit is None:
+            return self.get_response(request)
+        try:
+            response = self.get_response(request)
+        except BaseException as error:
+            _end(unit, request, None, error)
+            raise
+        _end(unit, request, response, None)
+        return response
+
+    def process_view(self, request: Any, view: Any, args: Any, kwargs: Any) -> None:
+        unit = getattr(request, "_tasalio_unit", None)
+        match = getattr(request, "resolver_match", None)
+        if unit is not None and match is not None and match.route:
+            unit.set_route("/" + str(match.route).lstrip("^/"))
+
+    async def _async_call(self, request: Any) -> Any:
+        unit = _begin(request)
+        if unit is None:
+            return await self.get_response(request)
+        try:
+            response = await self.get_response(request)
+        except BaseException as error:
+            _end(unit, request, None, error)
+            raise
+        _end(unit, request, response, None)
+        return response
+
+
+def _client() -> Client:
+    from .. import _ensure
+
+    return _ensure()
+
+
+def _begin(request: Any) -> Unit | None:
+    try:
+        client = _client()
+        if not client._active:
+            return None
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        method = request.method or "GET"
+        path = request.path
+        host = headers.get("host", "")
+        url = f"{request.scheme}://{host}{path}"
+        attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
+        unit = client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+        unit.scope.user_resolver = lambda: _user_id(request)
+        request._tasalio_unit = unit
+        return unit
+    except Exception:
+        return None
+
+
+def _user_id(request: Any) -> object:
+    user = getattr(request, "user", None)
+    return user.pk if user is not None and getattr(user, "is_authenticated", False) else None
+
+
+def _end(unit: Unit, request: Any, response: Any, error: BaseException | None) -> None:
+    try:
+        unit.status = getattr(response, "status_code", None) or (500 if error is not None else None)
+        if isinstance(error, Exception):
+            unit.client._capture(error, None, {"mechanism": "framework", "handled": False})
+        unit.finish(error)
+    except Exception:
+        pass
+
+
+def _got_request_exception(sender: Any, request: Any = None, **extra: Any) -> None:
+    try:
+        error = sys.exc_info()[1]
+        if error is not None:
+            _client()._capture(error, None, {"mechanism": "framework", "handled": False})
+    except Exception:
+        pass
+
+
+def _logged_in(sender: Any, request: Any = None, user: Any = None, **extra: Any) -> None:
+    try:
+        if user is not None and user.pk is not None:
+            _client().identify(user.pk)
+    except Exception:
+        pass
+
+
+def _logged_out(sender: Any, request: Any = None, user: Any = None, **extra: Any) -> None:
+    try:
+        _client().set_user(None)
+    except Exception:
+        pass
+
+
+_LITERALS = re.compile(r"'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b")
+
+
+def _query(execute: Any, sql: Any, params: Any, many: bool, context: dict[str, Any]) -> Any:
+    from .. import get_client
+
+    client = get_client()
+    parent = client._span_var.get() if client is not None and client._active else None
+    if client is None or parent is None or not parent.recording:
+        return execute(sql, params, many, context)
+    text = str(sql)
+    operation = text.split(None, 1)[0].upper() if text.strip() else "QUERY"
+    span = client._new_span(operation, CLIENT, client._scope(), parent, {
+        "db.system.name": getattr(context.get("connection"), "vendor", "other_sql"),
+        "db.query.text": _LITERALS.sub("?", text), "db.operation.name": operation,
+    })
+    try:
+        return execute(sql, params, many, context)
+    except Exception as error:
+        span.set_error(error)
+        raise
+    finally:
+        span.end()
+
+
+def _connected(sender: Any, connection: Any, **extra: Any) -> None:
+    if _query not in connection.execute_wrappers:
+        connection.execute_wrappers.append(_query)
+
+
+def setup() -> None:
+    import os
+
+    from django.conf import settings
+    from django.contrib.auth.signals import user_logged_in, user_logged_out
+    from django.core.signals import got_request_exception
+    from django.db.backends.signals import connection_created
+
+    from .. import init
+
+    options = dict(getattr(settings, "TASALIO", None) or {})
+    if "service" not in options and not os.environ.get("TASALIO_SERVICE"):
+        module = os.environ.get("DJANGO_SETTINGS_MODULE", "")
+        if module:
+            options["service"] = module.split(".")[0]
+    init(options)
+    middleware = list(settings.MIDDLEWARE)
+    if MIDDLEWARE not in middleware:
+        settings.MIDDLEWARE = [MIDDLEWARE, *middleware]
+    got_request_exception.connect(_got_request_exception, weak=False, dispatch_uid="tasalio")
+    user_logged_in.connect(_logged_in, weak=False, dispatch_uid="tasalio")
+    user_logged_out.connect(_logged_out, weak=False, dispatch_uid="tasalio")
+    connection_created.connect(_connected, weak=False, dispatch_uid="tasalio")

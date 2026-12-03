@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import asyncio
+import http.server
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import urllib.request
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from helpers import Recorder, attrs, client
+
+import tasalio
+
+
+@pytest.fixture
+def local_server() -> Iterator[tuple[str, list[dict[str, str]]]]:
+    seen: list[dict[str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(503 if self.path == "/down" else 200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}", seen
+    server.shutdown()
+
+
+def run_python(code: str, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=30,
+                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), **env})
+
+
+def test_outgoing_requests_are_traced_and_carry_identity_only_to_targets(local_server: Any) -> None:
+    requests = pytest.importorskip("requests")
+    httpx = pytest.importorskip("httpx")
+    base, seen = local_server
+    recorder = Recorder()
+    c = client(recorder, disabled_integrations=["logging", "excepthook", "threading", "asyncio", "atexit"], trace_propagation_targets=["127.0.0.1"])
+    unit = c.begin({"baggage": "tasalio.device_id=d9"}, "GET", 2, method="GET")
+    urllib.request.urlopen(base + "/a?secret=1").read()
+    requests.get(base + "/b")
+    httpx.get(base + "/c")
+    asyncio.run(_httpx_async(httpx, base + "/d"))
+    requests.get(base + "/down")
+    unit.finish()
+    urllib.request.urlopen(base + "/outside").read()
+    assert c.flush()
+    assert all("tasalio.device_id=d9" in h["baggage"] and h["traceparent"].startswith("00-" + unit.span.trace_id) for h in seen[:5])
+    assert "traceparent" not in seen[5]
+    spans = [s for s in recorder.items("/v1/traces") if s["kind"] == 3]
+    assert [attrs(s)["url.full"].split("/")[-1] for s in spans] == ["a", "b", "c", "d", "down"]
+    assert all(s["parentSpanId"] == unit.span.span_id for s in spans)
+    assert spans[-1]["status"]["code"] == 2 and attrs(spans[0])["http.response.status_code"] == 200
+
+
+async def _httpx_async(httpx: Any, url: str) -> None:
+    async with httpx.AsyncClient() as http_client:
+        await http_client.get(url)
+
+
+def test_no_identity_leaves_for_hosts_that_are_not_targets(local_server: Any) -> None:
+    base, seen = local_server
+    c = client(Recorder())
+    unit = c.begin({"baggage": "tasalio.device_id=d9"}, "GET", 2)
+    urllib.request.urlopen(base + "/x").read()
+    unit.finish()
+    assert "baggage" not in seen[0] and "traceparent" not in seen[0]
+
+
+def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, monkeypatch: Any) -> None:
+    base, _ = local_server
+    c = client(Recorder())
+    monkeypatch.setattr(c, "_outgoing_start", lambda *a: (_ for _ in ()).throw(RuntimeError("broken")))
+    unit = c.begin({}, "GET", 2)
+    assert urllib.request.urlopen(base + "/x").read() == b"ok"
+    unit.finish()
+
+
+def test_sender_restarts_in_a_forked_child() -> None:
+    result = run_python("""
+        import json, os, tasalio
+        sent = []
+        def transport(method, url, body, headers, timeout):
+            sent.append(url)
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        c = tasalio.init(key="tsl_sk_x", host="https://h", transport=transport)
+        c.track("parent")
+        pid = os.fork()
+        if pid == 0:
+            c.track("child")
+            os._exit(0 if c.flush() and any("/v1/batch" in u for u in sent) else 3)
+        _, status = os.waitpid(pid, 0)
+        print(json.dumps({"child": os.waitstatus_to_exitcode(status), "parent": c.flush()}))
+    """)
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == {"child": 0, "parent": True}, result.stderr
+
+
+def test_uncaught_errors_in_main_thread_threads_and_tasks() -> None:
+    result = run_python("""
+        import asyncio, gc, json, threading, tasalio
+        bodies = []
+        def transport(method, url, body, headers, timeout):
+            import gzip
+            if headers.get("Content-Encoding") == "gzip": body = gzip.decompress(body)
+            if url.endswith("/v1/errors"):
+                bodies.extend(json.loads(body)["errors"])
+                print(json.dumps([f'{e["exceptions"][0]["value"]}:{e["mechanism"]["type"]}:{e["mechanism"]["handled"]}' for e in bodies]), flush=True)
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        tasalio.init(key="tsl_sk_x", host="https://h", transport=transport)
+        t = threading.Thread(target=lambda: 1 / 0); t.start(); t.join()
+        async def fail(): raise KeyError("task")
+        async def main():
+            asyncio.get_running_loop().create_task(fail())
+            await asyncio.sleep(0.01)
+            gc.collect()
+        asyncio.run(main())
+        gc.collect()
+        raise ValueError("main")
+    """)
+    last = json.loads([line for line in result.stdout.splitlines() if line.startswith("[")][-1])
+    assert last == ["division by zero:uncaught:False", "'task':uncaught:False", "main:uncaught:False"], result.stderr
+    assert "ValueError: main" in result.stderr
+
+
+def test_monitor_decorator_context_manager_and_async() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    tasalio._client = c
+
+    @tasalio.monitor("tok-a")
+    def job(x: int) -> int:
+        return x * 2
+
+    @tasalio.monitor("tok-b")
+    async def async_job() -> str:
+        return "ok"
+
+    assert job(4) == 8
+    assert asyncio.run(async_job()) == "ok"
+    with pytest.raises(SystemExit), tasalio.monitor("tok-c"):
+        sys.exit(3)
+    urls = [r["url"].split("/v1/check-ins/")[1].split("?")[0] for r in recorder.requests if "check-ins" in r["url"]]
+    assert urls == ["tok-a/start", "tok-a", "tok-b/start", "tok-b", "tok-c/start", "tok-c/3"]
+    assert not any("X-Tasalio-Key" in r["headers"] for r in recorder.requests if "check-ins" in r["url"])
+
+
+def test_serverless_flushes_before_returning() -> None:
+    recorder = Recorder()
+    tasalio._client = client(recorder, flush_interval_ms=600_000)
+
+    @tasalio.serverless
+    def handler(event: dict[str, Any], context: Any) -> str:
+        tasalio.track("invoked")
+        return "done"
+
+    assert handler({}, None) == "done"
+    assert recorder.items("/v1/batch")[0]["name"] == "invoked"
+
+
+def test_public_key_sends_errors_and_events_but_not_logs_or_traces() -> None:
+    recorder = Recorder()
+    lines: list[str] = []
+    logger = type("L", (), {"warning": lambda self, m: lines.append(m), "error": lambda self, m: lines.append(m), "debug": lambda self, m: None})()
+    c = tasalio.Client(key="tsl_pk_public", host="https://h", transport=recorder, logger=logger, default_integrations=False)
+    c.logger.info("x")
+    c.start_span("s", lambda: None)
+    c.track("e")
+    assert c.flush()
+    assert sorted(set(recorder.paths()) - {"/v1/config"}) == ["/v1/batch"]
+    assert any("secret key" in line for line in lines)
+
+
+def test_calls_before_init_are_quiet_no_ops(caplog: Any) -> None:
+    tasalio._client = None
+    tasalio._warned = False
+    tasalio.track("x")
+    tasalio.capture_message("y")
+    assert tasalio.with_scope(lambda: 5) == 5
+    assert [r.getMessage() for r in caplog.records].count("tasalio: called before tasalio.init(); nothing is sent") == 1
+
+
+def test_with_scope_and_start_span_work_for_coroutines() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+
+    async def inner() -> int:
+        c.set_tag("in", "scope")
+        return await c.start_span("child", _one)
+
+    async def _one() -> int:
+        return 1
+
+    assert asyncio.run(c.with_scope(inner)) == 1
+    assert "in" not in c.get_current_scope().tags
+    assert c.flush()
+    assert [s["name"] for s in recorder.items("/v1/traces")] == ["child"]
+
+
+def test_sync_capture_never_waits_on_the_network() -> None:
+    def slow(*args: Any) -> Any:
+        time.sleep(1)
+        return 202, {}, b"{}"
+
+    c = tasalio.Client(key="tsl_sk_x", host="https://h", transport=slow, flush_at=1, default_integrations=False)
+    started = time.monotonic()
+    for _ in range(50):
+        c.track("fast")
+        c.capture_message("fast")
+    assert time.monotonic() - started < 0.5
+    c.close(100)

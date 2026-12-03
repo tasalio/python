@@ -62,6 +62,7 @@ class Scope:
         self.parent_span_id: str | None = None
         self.sampled: bool | None = None
         self.user_resolver: Callable[[], object] | None = None
+        self.route_resolver: Callable[[], str | None] | None = None
 
     def _say(self, level: str, cause: str, message: str) -> None:
         self._client._say(level, cause, message)
@@ -75,6 +76,7 @@ class Scope:
             scope.user_id, scope.device_id, scope.session_id = self.user_id, self.device_id, self.session_id
             scope.breadcrumbs = deque(self.breadcrumbs, maxlen=50)
             scope.request, scope.route, scope.user_resolver = self.request, self.route, self.user_resolver
+            scope.route_resolver = self.route_resolver
             scope.trace_id, scope.span_id, scope.parent_span_id, scope.sampled = self.trace_id, self.span_id, self.parent_span_id, self.sampled
         return scope
 
@@ -90,6 +92,14 @@ class Scope:
             except Exception:
                 return None
         return self.user_id
+
+    def current_route(self) -> str | None:
+        if self.route is None and self.route_resolver is not None:
+            try:
+                return self.route_resolver()
+            except Exception:
+                return None
+        return self.route
 
     @guarded()
     def set_user(self, user: object) -> None:

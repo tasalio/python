@@ -52,7 +52,9 @@ class TasalioMiddleware:
             host = headers.get("host") or str(server[0])
             url = f"{scope.get('scheme', 'http')}://{host}{path}"
             attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-            return client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+            unit = client.begin(headers, method, SERVER, attributes, client.request_info(method, url, headers), method)
+            unit.scope.route_resolver = lambda: self.route(scope)
+            return unit
         except Exception:
             return None
 
