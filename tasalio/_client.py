@@ -37,9 +37,8 @@ from ._scope import (
     parse_identity,
     parse_traceparent,
 )
-from ._transport import ERRORS, EVENTS, LOGS, SPANS, Dispatcher, Entry, Stream, otlp_attributes, sending, urllib_transport
+from ._transport import ERRORS, EVENTS, LOGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, Stream, otlp_attributes, sending, urllib_transport
 
-VERSION = "0.1.0"
 SPEC = "1.0.0"
 LEVELS = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "error": 17, "fatal": 21}
 ERROR_LEVELS = ("fatal", "error", "warning", "info")
@@ -340,7 +339,7 @@ class Client:
             d = self._dispatcher
             token = sending.set(True)
             try:
-                status, headers, raw = d.transport("GET", d.host + "/v1/config", b"", {"X-Tasalio-Key": d.key}, d.request_timeout)
+                status, headers, raw = d.transport("GET", d.host + "/v1/config", b"", {"X-Tasalio-Key": d.key, "User-Agent": USER_AGENT}, d.request_timeout)
             finally:
                 sending.reset(token)
             body = json.loads(raw) if 200 <= int(status) < 300 and raw else None
@@ -968,7 +967,8 @@ class Client:
         data = truncate(str(body), 10000).encode() if body is not None else b""
         token_ = sending.set(True)
         try:
-            answer, _, _ = self._dispatcher.transport("POST", url, data, {"Content-Type": "text/plain"}, self._dispatcher.request_timeout)
+            headers = {"Content-Type": "text/plain", "User-Agent": USER_AGENT}
+            answer, _, _ = self._dispatcher.transport("POST", url, data, headers, self._dispatcher.request_timeout)
         except Exception as error:
             answer = 0
             self._say("debug", "check_in:network", f"heartbeat ping failed: {error!r}")

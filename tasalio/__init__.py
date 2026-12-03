@@ -12,9 +12,10 @@ import threading
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from ._client import SPEC, VERSION, Client, Logger, Unit
+from ._client import SPEC, Client, Logger, Unit
 from ._logs import LoggingHandler
 from ._scope import Scope, Span
+from ._transport import VERSION
 
 __version__ = VERSION
 __all__ = [

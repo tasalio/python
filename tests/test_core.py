@@ -82,10 +82,23 @@ def test_no_identity_leaves_for_hosts_that_are_not_targets(local_server: Any) ->
     assert "baggage" not in seen[0] and "traceparent" not in seen[0]
 
 
-def test_ingest_requests_carry_only_the_allowed_headers(local_server: Any) -> None:
+def test_urllib_adds_no_headers_of_its_own(local_server: Any) -> None:
     base, seen = local_server
     urllib_transport("GET", base + "/v1/config", b"", {"X-Tasalio-Key": "k"}, 5)
     assert set(seen[0]) - {"host", "accept-encoding", "connection"} == {"x-tasalio-key"}
+
+
+def test_every_request_names_the_sdk_in_user_agent() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    c.capture_exception(RuntimeError("boom"))
+    c.track("signed_up")
+    c.logger.info("hello")
+    c.start_span("work", lambda: None)
+    c.check_in("nightly", "ok")
+    assert c.flush(2000)
+    assert {"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"} <= set(recorder.paths())
+    assert {r["headers"]["User-Agent"] for r in recorder.requests} == {f"tasalio-python/{tasalio.VERSION}"}
 
 
 def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, monkeypatch: Any) -> None:
