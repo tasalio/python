@@ -17,6 +17,7 @@ import pytest
 from helpers import Recorder, attrs, client
 
 import tasalio
+from tasalio._transport import urllib_transport
 
 
 @pytest.fixture
@@ -79,6 +80,12 @@ def test_no_identity_leaves_for_hosts_that_are_not_targets(local_server: Any) ->
     urllib.request.urlopen(base + "/x").read()
     unit.finish()
     assert "baggage" not in seen[0] and "traceparent" not in seen[0]
+
+
+def test_ingest_requests_carry_only_the_allowed_headers(local_server: Any) -> None:
+    base, seen = local_server
+    urllib_transport("GET", base + "/v1/config", b"", {"X-Tasalio-Key": "k"}, 5)
+    assert set(seen[0]) - {"host", "accept-encoding", "connection"} == {"x-tasalio-key"}
 
 
 def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, monkeypatch: Any) -> None:
