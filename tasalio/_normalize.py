@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import json
 import math
 import re
@@ -41,8 +42,13 @@ def words(key: str) -> list[str]:
 
 
 def is_sensitive(key: str, extra: Iterable[str] = ()) -> bool:
+    return _sensitive(key, tuple(w for w in extra if isinstance(w, str)))
+
+
+@functools.lru_cache(maxsize=4096)
+def _sensitive(key: str, extra: tuple[str, ...]) -> bool:
     found = words(key)
-    for entry in (*SENSITIVE, *(w for w in extra if isinstance(w, str))):
+    for entry in (*SENSITIVE, *extra):
         run = words(entry)
         if run and any(found[i:i + len(run)] == run for i in range(len(found) - len(run) + 1)):
             return True
