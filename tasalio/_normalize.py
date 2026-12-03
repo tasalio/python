@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -15,8 +16,9 @@ UNREADABLE = "[Unreadable]"
 CIRCULAR = "[Circular]"
 
 SENSITIVE = (
-    "password", "passwd", "pwd", "secret", "token", "auth", "api_key", "apikey", "jwt", "bearer",
-    "session", "sid", "cookie", "csrf", "xsrf", "credential", "card", "cvv", "ssn", "iban",
+    "password", "passwd", "pwd", "secret", "token", "auth", "authorization", "api key", "apikey", "private key", "jwt",
+    "bearer", "session", "session id", "sessionid", "sid", "cookie", "set cookie", "csrf", "xsrf", "credential",
+    "credentials", "card number", "cvv", "ssn", "iban",
 )
 BLOCKED_IDS = frozenset((
     "anonymous", "guest", "distinct_id", "distinctid", "device_id", "deviceid", "user_id", "userid",
@@ -34,9 +36,17 @@ def truncate(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", "ignore") if len(raw) > max_bytes else raw.decode("utf-8")
 
 
+def words(key: str) -> list[str]:
+    return re.sub(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])", r"\1\3 \2\4", key).lower().replace("_", " ").replace("-", " ").replace(".", " ").split()
+
+
 def is_sensitive(key: str, extra: Iterable[str] = ()) -> bool:
-    lower = key.lower()
-    return any(word in lower for word in SENSITIVE) or any(isinstance(w, str) and w and w.lower() in lower for w in extra)
+    found = words(key)
+    for entry in (*SENSITIVE, *(w for w in extra if isinstance(w, str))):
+        run = words(entry)
+        if run and any(found[i:i + len(run)] == run for i in range(len(found) - len(run) + 1)):
+            return True
+    return False
 
 
 def valid_id(value: object) -> str | None:
