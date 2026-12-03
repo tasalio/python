@@ -78,10 +78,13 @@ except PaymentError as error:
 Use the secret key (`tsl_sk_`). With the public key (`tsl_pk_`) only events and errors are sent, and
 logs and traces stay off. Without a key the SDK logs one error and does nothing.
 
-`init` also captures uncaught errors (the main thread, threads and asyncio tasks), sends `logging`
-records as logs, traces outgoing `urllib`, `http.client`, `requests` and `httpx` calls, and sends what
-is queued at exit. One background thread sends batches for sync and async code; it restarts in a
-forked child (gunicorn, Celery prefork, uWSGI).
+`init` also captures uncaught errors (the main thread, threads, asyncio and uvloop tasks, exceptions
+raised in `__del__`), sends `logging` records as logs, traces outgoing `urllib`, `http.client`,
+`requests` and `httpx` calls, and sends what is queued at exit. A thread or `ThreadPoolExecutor` job
+started inside a request gets a copy of the request's scope, so what it sets never leaks into other
+requests. One background thread sends batches over one kept-alive connection for sync and async code;
+it starts again in a forked child (gunicorn with `--preload` and gevent workers, Celery prefork,
+uWSGI). Under uWSGI, start it with `--enable-threads`; the SDK warns when threads are off.
 
 ## Django
 
@@ -91,8 +94,10 @@ TASALIO = {"release": "web@1.4.0"}  # optional; TASALIO_* env vars work too
 ```
 
 The app inits the SDK, puts its middleware first, and gives each request a scope and a SERVER span
-named by the URL pattern (`GET /users/<int:pk>/`). Errors carry `request.user.pk`, a login is linked
-to the visitor's device, and ORM queries become spans with their literals masked.
+named by the URL pattern (`GET /users/<int:pk>/`). Errors and spans carry `request.user.pk` once the
+request has loaded the user (the SDK never loads it itself, so it adds no query), a login is linked to
+the visitor's device, and ORM queries become spans with their literals masked. Streaming responses end
+their span when the stream closes. `python manage.py tasalio_test` checks the setup.
 
 ## FastAPI and Starlette
 
@@ -103,6 +108,9 @@ tasalio.init()
 app = FastAPI()
 app.add_middleware(TasalioMiddleware)
 ```
+
+An exception that an exception handler turns into a 5xx answer, `HTTPException(500)` included, is
+reported as well; 4xx answers are not errors. Websocket and lifespan errors are reported too.
 
 ## Flask
 
@@ -144,14 +152,17 @@ app.conf.beat_schedule = {
 ```
 
 Each task runs in its own scope with a CONSUMER span, continuing the trace, device and user of the
-code that queued it. A failed task is reported with mechanism `job`. A beat entry with a
-`tasalio_heartbeat` header pings start, then ok or fail.
+code that queued it. A failed task is reported with mechanism `job`, unless the task lists the
+exception in `throws`. A beat entry with a `tasalio_heartbeat` header pings start, then ok or fail.
+Each worker child sends what it queued when it exits, `max_tasks_per_child` included.
 
 ## Logs
 
-The root logger gets a `tasalio.LoggingHandler` at init. Its records, with their `extra` fields, are
-sent as logs on the current trace; `logger.exception(...)` is also sent as an error with mechanism
-`logger`. To choose loggers yourself, pass `disabled_integrations=["logging"]` and add the handler.
+Every logger's records at INFO and above, with their `extra` fields, are sent as logs on the current
+trace, whatever handlers `dictConfig` sets up and including loggers with `propagate = False`. A
+logger still needs its level to let a record through (the root logger's default is WARNING).
+`logger.exception(...)` is also sent as an error with mechanism `logger`. To choose loggers yourself,
+pass `disabled_integrations=["logging"]` and add a `tasalio.LoggingHandler`.
 `tasalio.logger.info("paid", {"order": 7})` logs without the `logging` module. For loguru:
 `import tasalio.loguru` and `logger.add(tasalio.loguru.sink)`.
 
@@ -203,7 +214,9 @@ clients yourself.
 def handler(event, context): ...
 ```
 
-Errors are captured and everything queued is sent before the handler returns.
+Each call runs in a fresh scope, errors are captured, and everything queued is sent before the handler
+returns (async handlers flush off the event loop). Work that ends with `os._exit` or in a
+`multiprocessing` child or an RQ job: call `tasalio.flush()` at its end.
 
 ## Flush and close
 
@@ -218,7 +231,32 @@ that exit normally on SIGTERM (gunicorn, uvicorn, Celery) run it.
 TASALIO_KEY=tsl_sk_... python -m tasalio test
 ```
 
-sends an error, an event, a log and a span, and prints what ingest answered for each.
+sends an error, an event, a log and a span, and prints what ingest answered for each. Django has the
+same as `python manage.py tasalio_test`. With `debug=True` (or `TASALIO_DEBUG=1`) the SDK logs every
+drop, hold, retry and answer from ingest to the `tasalio` logger.
+
+## Networks
+
+The SDK sends with the standard library only. It uses `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` from
+the environment. For a corporate or self-signed CA, set `ca_certs="/path/ca.pem"`, or
+`SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE`; otherwise the system's certificates are used (the Windows
+certificate store on Windows). If ingest is down, slow, rate limiting or answering garbage, your app
+does not wait: records stay queued (at most `max_queue_size`), retries back off, and a `flush` or
+`close` never waits longer than its timeout.
+
+## Overhead
+
+Measured with `python benchmarks/bench.py` (Python 3.12, an arm64 Mac, in
+Docker):
+
+| | |
+|---|---|
+| `track` in the calling thread | 6 µs |
+| `logger.info` in the calling thread | 5 µs |
+| `capture_exception` in the calling thread | 40 µs |
+| CPU per record on the send path (JSON and gzip) | 1.4 µs |
+| Memory of a full queue (1000 events) | 380 KiB |
+| Latency added to a request by the WSGI or ASGI middleware | 15 µs |
 
 ## Options
 
@@ -240,16 +278,17 @@ what the code leaves out. Code wins over the environment.
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
 | `max_queue_size` | `1000` | Records kept while the host is down; the oldest go first |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | |
+| `ca_certs` | `SSL_CERT_FILE`, then `REQUESTS_CA_BUNDLE` | A CA bundle file or directory for ingest's certificate |
 | `send_default_pii` | `False` | Keep auth, cookie and IP headers in request data |
 | `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |
 | `ignore_errors` | | Exception classes, strings or patterns; matching errors are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (a dict) or return `None` to drop it |
-| `default_integrations` | `True` | `excepthook`, `threading`, `asyncio`, `atexit`, `logging`, `http`, `otel` |
+| `default_integrations` | `True` | `excepthook`, `threading`, `asyncio`, `unraisable`, `atexit`, `logging`, `http`, `otel` |
 | `disabled_integrations` | | Names from the list above to leave off |
 | `trace_propagation_targets` | none | Hosts (strings or patterns) that get `traceparent` and `baggage` on outgoing calls |
 | `initial_scope` | | `{"tags": {...}, "context": {...}}` on every record, kept by `reset()` |
 | `logger` | the `tasalio` logger | Where the SDK's own warnings go |
-| `transport` | urllib | Your own HTTP sender |
+| `transport` | `http.client`, kept alive | Your own sender: `(method, url, body, headers, timeout) -> (status, headers, body)` |
 
 ## For AI agents
 
@@ -262,7 +301,17 @@ Add this to your `AGENTS.md`:
   a request goes in `tasalio.enter_scope(fn)` so it gets its own user and trace.
 ```
 
-Python 3.10+. MIT licence.
+## Support and stability
+
+- CPython 3.10 to 3.15, on Linux, macOS and Windows. A Python version is supported while it gets
+  upstream security fixes, and 3.10 for as long as the main frameworks support it.
+- Django 4.2 and later, Flask 2.3 and later, Starlette 0.27 (FastAPI 0.100) and later, Celery 5.3 and
+  later. CI tests the oldest and the newest of each.
+- Semantic versioning from 1.0. Until then a minor release may change the public API, and the
+  changelog says how. The public API is what `tasalio.__all__`, the framework modules and this README
+  name; everything else, and every name starting with `_`, is internal.
+
+MIT licence.
 
 <!-- tasalio:footer -->
 # Resources
