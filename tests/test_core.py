@@ -57,7 +57,7 @@ def test_outgoing_requests_are_traced_and_carry_identity_only_to_targets(local_s
     unit = c._begin({"baggage": "tasalio.device_id=d9"}, "GET", 2, method="GET")
     urllib.request.urlopen(base + "/a?secret=1").read()
     requests.get(base + "/b")
-    httpx.get(base + "/c")
+    httpx.get(base.replace("://", "://user:pass@") + "/orders/123456789/c?token=t")
     asyncio.run(_httpx_async(httpx, base + "/d"))
     requests.get(base + "/down")
     unit.finish()
@@ -67,6 +67,8 @@ def test_outgoing_requests_are_traced_and_carry_identity_only_to_targets(local_s
     assert "traceparent" not in seen[5]
     spans = [s for s in recorder.items("/v1/traces") if s["kind"] == 3]
     assert [attrs(s)["url.full"].split("/")[-1] for s in spans] == ["a", "b", "c", "d", "down"]
+    assert attrs(spans[2])["url.full"] == base + "/orders/*/c"
+    assert unit.scope.breadcrumbs[2]["data"]["url"] == base + "/orders/*/c"
     assert all(s["parentSpanId"] == unit.span.span_id for s in spans)
     assert spans[-1]["status"]["code"] == 2 and attrs(spans[0])["http.response.status_code"] == 200
 

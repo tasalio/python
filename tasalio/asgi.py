@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
 from ._client import Client, Unit
-from ._scope import SERVER
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -55,9 +54,7 @@ class TasalioMiddleware:
             path = str(scope.get("root_path", "")) + str(scope.get("path", ""))
             server = scope.get("server") or ("", None)
             host = headers.get("host") or str(server[0])
-            url = f"{scope.get('scheme', 'http')}://{host}{path}"
-            attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-            unit = client._begin(headers, method, SERVER, attributes, client._request_info(method, url, headers), method)
+            unit = client._begin_request(headers, method, str(scope.get("scheme", "http")), host, path)
             unit.scope.route_resolver = lambda: self.route(scope)
             return unit
         except Exception:

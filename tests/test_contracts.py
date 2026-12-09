@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from spec_runner import FIXTURES, MANIFEST, load
 
-from tasalio._normalize import fnv1a, parse_traits
+from tasalio._normalize import fnv1a, parse_traits, reduce_path, reduce_url, request_headers
 from tasalio._transport import decide, hold_categories
 
 ENDPOINT_CATEGORIES = {"/v1/batch": ("event", "identify"), "/v1/errors": ("error",), "/v1/identify": ("identify",)}
@@ -54,6 +54,15 @@ def test_traits(case: dict[str, Any]) -> None:
     assert {k: json.dumps(v) for k, v in once.items()} == out["setOnce"]
     assert unset == out["unset"]
     assert sorted(map(json.dumps, drops)) == sorted(map(json.dumps, out["drops"]))
+
+
+@pytest.mark.parametrize("case", params("privacy"))
+def test_privacy(case: dict[str, Any]) -> None:
+    if case["kind"] == "headers":
+        sent = request_headers({k.lower(): v for k, v in case["in"].items()}, case["sendDefaultPii"], case.get("redactedKeys", []))
+        assert sent == {k.lower(): v for k, v in case["out"].items()}
+    else:
+        assert (reduce_path if case["kind"] == "path" else reduce_url)(case["in"]) == case["out"]
 
 
 @pytest.mark.parametrize("case", params("sampling"))

@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from ._client import Client, Unit
-from ._scope import SERVER
 
 
 class TasalioMiddleware:
@@ -45,13 +44,12 @@ def begin(client: Client | None, environ: dict[str, Any]) -> Unit | None:
         client = client or _ensure()
         if not client._active:
             return None
-        headers = {k[5:].replace("_", "-").lower(): v for k, v in environ.items() if k.startswith("HTTP_") and isinstance(v, str)}
+        headers = {k.removeprefix("HTTP_").replace("_", "-").lower(): v for k, v in environ.items()
+                   if (k.startswith("HTTP_") or k in ("CONTENT_TYPE", "CONTENT_LENGTH")) and isinstance(v, str) and v}
         method = str(environ.get("REQUEST_METHOD", "GET"))
         path = str(environ.get("SCRIPT_NAME", "")) + str(environ.get("PATH_INFO", ""))
         host = headers.get("host") or str(environ.get("SERVER_NAME", ""))
-        url = f"{environ.get('wsgi.url_scheme', 'http')}://{host}{path}"
-        attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-        unit = client._begin(headers, method, SERVER, attributes, client._request_info(method, url, headers), method)
+        unit = client._begin_request(headers, method, str(environ.get("wsgi.url_scheme", "http")), host, path)
         environ["tasalio.unit"] = unit
         return unit
     except Exception:

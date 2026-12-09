@@ -20,12 +20,13 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from . import _errors
-from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, parse_traits, truncate, valid_id
+from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, parse_traits, reduce_path, reduce_url, request_headers, truncate, valid_id
 from ._options import Options, parse
 from ._scope import (
     CLIENT,
     INTERNAL,
     MAX_SPANS_PER_TRACE,
+    SERVER,
     Scope,
     Span,
     TraceState,
@@ -38,7 +39,7 @@ from ._scope import (
 )
 from ._transport import ERRORS, EVENTS, LOGS, MAX_PINGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, HttpTransport, Stream, otlp_attributes, sending
 
-SPEC = "1.1.0"
+SPEC = "1.3.0"
 LEVELS = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "error": 17, "fatal": 21}
 ERROR_LEVELS = ("fatal", "error", "warning", "info")
 
@@ -68,7 +69,7 @@ class Unit:
         if route:
             self.route = route
             self.scope.route = route
-            self.span.attributes["http.route"] = route
+            self.span.attributes["http.route"] = self.span.attributes["url.path"] = route
             self.span.name = f"{self.method} {route}" if self.method else route
 
     def finish(self, error: BaseException | None = None) -> None:
@@ -527,12 +528,13 @@ class Client:
         scope.span_id = span.span_id
         return Unit(self, scope, span, method)
 
-    def _request_info(self, method: str, url: str, headers: Mapping[str, str]) -> dict[str, Any]:
-        """The request block errors carry: no query, no cookies or auth headers unless send_default_pii."""
-        private = ("cookie", "authorization", "set-cookie", "x-forwarded-for", "x-real-ip", "proxy-authorization")
-        kept = {k: truncate(v, 1024) for k, v in list(headers.items())[:50]
-                if isinstance(v, str) and (self.options.send_default_pii or k.lower() not in private)}
-        return {"method": method, "url": truncate(url.split("?")[0], 1024), "headers": kept}
+    def _begin_request(self, headers: Mapping[str, str], method: str, scheme: str, host: str, path: str) -> Unit:
+        """An incoming request's unit: section 19 decides which headers and how much of the path leave."""
+        path = reduce_path(path)
+        attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
+        request = {"method": method, "url": truncate(f"{scheme}://{host}{path}", 1024),
+                   "headers": request_headers(headers, self.options.send_default_pii, self.options.redacted_keys)}
+        return self._begin(headers, method, SERVER, attributes, request, method)
 
     # tracing
 
@@ -634,7 +636,7 @@ class Client:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
         span = self._new_span(method, CLIENT, scope, parent, {
-            "http.request.method": method, "url.full": urllib.parse.urlunsplit(parts._replace(query="", fragment="")),
+            "http.request.method": method, "url.full": reduce_url(url),
             "server.address": host,
         })
         headers: dict[str, str] = {}
@@ -732,8 +734,9 @@ class Client:
         context_block = dict(scope.context)
         if opts.get("context") is not None:
             context_block.update(self._norm.props(opts["context"]))
-        if scope.current_route():
-            context_block["$route"] = scope.current_route()
+        route = scope.current_route()
+        if route:
+            context_block["$route"] = route
         if error is not None and _errors.notes(error):
             context_block["notes"] = _errors.notes(error)
         tags = dict(scope.tags)
@@ -762,9 +765,11 @@ class Client:
             for key, value in (("user_id", user), ("device_id", device), ("session_id", session)):
                 if value:
                     item[key] = value
-        request = opts.get("request") if opts.get("request") is not None else scope.request
-        if request is not None:
-            item["request"] = self._norm.props(request) if request is not scope.request else request
+        if opts.get("request") is not None:
+            item["request"] = self._norm.props(opts["request"])
+        elif scope.request is not None:
+            url = scope.request["url"]
+            item["request"] = {**scope.request, "url": urllib.parse.urlsplit(url)._replace(path=route).geturl() if route else url}
         if isinstance(opts.get("fingerprint"), (list, tuple)):
             item["fingerprint"] = [truncate(str(p), 128) for p in opts["fingerprint"][:8]]
         admitted = self._admit(item, self.options.before_send, "error", self.rates["errors"], None)

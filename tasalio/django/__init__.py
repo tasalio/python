@@ -11,7 +11,7 @@ import sys
 from typing import Any
 
 from .._client import Client, Unit
-from .._scope import CLIENT, SERVER
+from .._scope import CLIENT
 
 __all__ = ["TasalioMiddleware"]
 
@@ -67,12 +67,7 @@ def _begin(request: Any) -> Unit | None:
         if not client._active:
             return None
         headers = {k.lower(): v for k, v in request.headers.items()}
-        method = request.method or "GET"
-        path = request.path
-        host = headers.get("host", "")
-        url = f"{request.scheme}://{host}{path}"
-        attributes = {"http.request.method": method, "url.path": path, "server.address": host.split(":")[0]}
-        unit = client._begin(headers, method, SERVER, attributes, client._request_info(method, url, headers), method)
+        unit = client._begin_request(headers, request.method or "GET", request.scheme, headers.get("host", ""), request.path)
         unit.scope.user_resolver = lambda: _user_id(request)
         unit.scope.route_resolver = lambda: _route(request)
         return unit

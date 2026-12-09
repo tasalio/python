@@ -87,13 +87,14 @@ def test_django() -> None:
     assert settings.MIDDLEWARE[0] == "tasalio.django.TasalioMiddleware"
     web = Client(raise_request_exception=False)
     assert web.get("/users/7/", HTTP_BAGGAGE="tasalio.device_id=d1,tasalio.session_id=s1").status_code == 200
-    assert web.get("/boom/").status_code == 500
+    assert web.get("/boom/", HTTP_USER_AGENT="ua", HTTP_X_API_KEY="k1", HTTP_CF_CONNECTING_IP="203.0.113.7").status_code == 500
     assert web.get("/missing/").status_code == 404
     assert web.get("/login/", HTTP_COOKIE="tsl_did=d2").status_code == 200
     assert tasalio.flush()
     r = django_recorder
     spans = {s["name"]: s for s in r.items("/v1/traces")}
     assert attrs(spans["GET /users/<int:pk>/"])["http.response.status_code"] == 200
+    assert attrs(spans["GET /users/<int:pk>/"])["url.path"] == "/users/<int:pk>/"
     assert attrs(spans["GET /boom/"])["http.response.status_code"] == 500 and spans["GET /boom/"]["status"]["code"] == 2
     assert spans["GET /missing/"]["status"]["code"] == 0
     query = next(s for s in r.items("/v1/traces") if attrs(s).get("db.system.name") == "sqlite")
@@ -105,6 +106,7 @@ def test_django() -> None:
     boom = next(e for e in errors if e["exceptions"][0]["value"] == "django boom")
     assert boom["mechanism"] == {"type": "framework", "handled": False, "synthetic": False}
     assert boom["request"]["url"].endswith("/boom/") and boom["exceptions"][0]["stack"][-1]["in_app"]
+    assert boom["request"]["headers"]["user-agent"] == "ua" and not {"x-api-key", "cf-connecting-ip", "cookie"} & set(boom["request"]["headers"])
     assert not [e for e in errors if e["exceptions"][0]["value"] == "nope"]
     login = next(e for e in errors if e["exceptions"][0]["value"] == "after login")
     assert login["user_id"] == "1" and login["device_id"] == "d2"
@@ -161,16 +163,21 @@ def test_flask() -> None:
     web = app.test_client()
     with web.get("/items/3", headers={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}) as response:
         assert response.status_code == 200
-    with web.get("/boom") as response:
+    with web.get("/boom", headers={"User-Agent": "ua", "X-Api-Key": "k1", "Content-Type": "text/plain"}) as response:
         assert response.status_code == 500
+    with web.get("/nothing/48213?token=t") as response:
+        assert response.status_code == 404
     assert c.flush()
     spans = {s["name"]: s for s in recorder.items("/v1/traces")}
+    assert attrs(spans["GET /items/<int:item>"])["url.path"] == "/items/<int:item>"
+    assert attrs(spans["GET"])["url.path"] == "/nothing/*"
     assert spans["GET /items/<int:item>"]["traceId"] == "4bf92f3577b34da6a3ce929d0e0e4736"
     assert spans["GET /items/<int:item>"]["parentSpanId"] == "00f067aa0ba902b7"
     assert spans["GET /boom"]["status"]["code"] == 2
     [error] = recorder.items("/v1/errors")
     assert error["exceptions"][0]["value"] == "flask boom" and error["mechanism"]["handled"] is False
     assert error["context"]["$route"] == "/boom"
+    assert error["request"]["headers"] == {"user-agent": "ua", "content-type": "text/plain", "host": "localhost"}
 
 
 @pytest.mark.parametrize("kind", ["fastapi", "starlette"])
@@ -219,14 +226,16 @@ def test_asgi_frameworks(kind: str) -> None:
         app = Starlette(routes=[Route("/items/{item_id}", item), Route("/boom", boom), Route("/gone", gone)], middleware=[Middleware(TasalioMiddleware)])
     web = TestClient(app, raise_server_exceptions=False)
     assert web.get("/items/5").status_code == 200
-    assert web.get("/boom").status_code == 500
+    assert web.get("/boom", headers={"X-Tasalio-Key": "tsl_sk_1", "Referer": "https://a.test/u/dana@example.com?q=1"}).status_code == 500
     assert web.get("/gone").status_code == 404
     assert c.flush()
     spans = {s["name"]: s for s in recorder.items("/v1/traces")}
     assert set(spans) >= {"GET /items/{item_id}", "GET /boom", "GET /gone"}, spans.keys()
     assert spans["GET /boom"]["status"]["code"] == 2 and spans["GET /gone"]["status"]["code"] == 0
+    assert attrs(spans["GET /items/{item_id}"])["url.path"] == "/items/{item_id}"
     [error] = recorder.items("/v1/errors")
     assert error["exceptions"][0]["value"] == f"{kind} boom"
+    assert error["request"]["headers"]["referer"] == "https://a.test/u/*" and "x-tasalio-key" not in error["request"]["headers"]
 
 
 def test_celery() -> None:

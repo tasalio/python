@@ -268,7 +268,7 @@ what the code leaves out. Code wins over the environment.
 | `max_queue_size` | `1000` | Records kept while the host is down; the oldest go first |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | |
 | `ca_certs` | `SSL_CERT_FILE`, then `REQUESTS_CA_BUNDLE` | A CA bundle file or directory for ingest's certificate |
-| `send_default_pii` | `False` | Keep auth, cookie and IP headers in request data |
+| `send_default_pii` | `False` | Send every request header, not only accept, accept-language, content-length, content-type, host, referer and user-agent; values of auth, key, token, cookie and similar headers stay `[Filtered]` |
 | `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |
 | `ignore_errors` | | Exception classes, strings or patterns; matching errors are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (a dict) or return `None` to drop it |

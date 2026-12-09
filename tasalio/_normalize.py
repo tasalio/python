@@ -5,6 +5,7 @@ import functools
 import json
 import math
 import re
+import urllib.parse
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -53,6 +54,36 @@ def _sensitive(key: str, extra: tuple[str, ...]) -> bool:
         if run and any(found[i:i + len(run)] == run for i in range(len(found) - len(run) + 1)):
             return True
     return False
+
+
+SAFE_HEADERS = frozenset(("accept", "accept-language", "content-length", "content-type", "host", "referer", "user-agent"))
+SECRET_HEADER = re.compile("auth|token|secret|password|passwd|pwd|key|jwt|bearer|sso|saml|csrf|xsrf|credential|session|sid|identity|signature|cookie")
+ID_SEGMENT = re.compile(r"[0-9]+|.*@.*|(?=.{16}).*[0-9].*|(?=.{16})[0-9a-fA-F-]+", re.S)
+
+
+def reduce_path(path: str) -> str:
+    path = re.split("[?#]", path, maxsplit=1)[0]
+    return "/".join("*" if ID_SEGMENT.fullmatch(urllib.parse.unquote(s)) else s for s in path.split("/"))
+
+
+def reduce_url(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ""
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], reduce_path(parts.path), "", ""))
+
+
+def request_headers(headers: Mapping[str, object], pii: bool, redacted: Iterable[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, value in headers.items():
+        name = key.lower()
+        if len(out) >= 50 or not isinstance(value, str) or not (pii or name in SAFE_HEADERS):
+            continue
+        if SECRET_HEADER.search(name) or is_sensitive(name, redacted):
+            value = FILTERED
+        out[key] = truncate(reduce_url(value) if name == "referer" else value, 1024)
+    return out
 
 
 def valid_id(value: object) -> str | None:
