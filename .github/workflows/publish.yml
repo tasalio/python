@@ -6,9 +6,12 @@ jobs:
   pypi:
     runs-on: ubuntu-latest
     environment: pypi
-    permissions: {id-token: write}
+    permissions: {contents: read, id-token: write}
     steps:
       - uses: actions/checkout@v5
+      - name: The release tag is the version in pyproject.toml
+        run: grep -qx "version = \"${TAG#v}\"" pyproject.toml || { echo "release tag $TAG does not match the version in pyproject.toml" >&2; exit 1; }
+        env: {TAG: "${{ github.event.release.tag_name }}"}
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
       - run: pip install build && python -m build
