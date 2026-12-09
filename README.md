@@ -175,7 +175,9 @@ with tasalio.monitor("<token>"):
 ```
 
 `monitor` pings start, then ok, or fail with the error; `sys.exit(3)` reports exit code 3. It works on
-async functions too. `tasalio.check_in(token, "ok")` sends one signal yourself. Pings never raise.
+async functions too. `tasalio.check_in(token, "ok")` sends one signal yourself. Pings never raise and
+never make the job wait: they are queued in order, and sent in the background and at `flush`, `close`
+and exit.
 
 ## OpenTelemetry
 

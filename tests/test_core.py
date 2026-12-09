@@ -180,6 +180,7 @@ def test_monitor_decorator_context_manager_and_async() -> None:
     assert asyncio.run(async_job()) == "ok"
     with pytest.raises(SystemExit), tasalio.monitor("tok-c"):
         sys.exit(3)
+    assert c.flush()
     urls = [r["url"].split("/v1/check-ins/")[1].split("?")[0] for r in recorder.requests if "check-ins" in r["url"]]
     assert urls == ["tok-a/start", "tok-a", "tok-b/start", "tok-b", "tok-c/start", "tok-c/3"]
     assert not any("X-Tasalio-Key" in r["headers"] for r in recorder.requests if "check-ins" in r["url"])

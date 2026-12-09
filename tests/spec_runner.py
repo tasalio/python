@@ -579,11 +579,24 @@ def host_functions(names: list[str]) -> None:
                 raise AssertionError("an invalid URL did not fail as it does without the SDK")
 
 
+def pings_sent(client: tasalio.Client) -> None:
+    """Waits for the sender to finish the heartbeat pings queued so far."""
+    dispatcher = getattr(client, "_dispatcher", None)
+    if dispatcher is None:
+        return
+    while dispatcher.pings:
+        time.sleep(0.001)
+    with dispatcher.send_lock:
+        pass
+
+
 async def execute(case: dict[str, Any]) -> None:
     run = Run(case)
     try:
         await run.steps(case.get("steps") or [])
         host_functions(case.get("host") or [])
+        for client in run.clients.values():
+            await asyncio.to_thread(pings_sent, client)
         check(run)
     finally:
         for client in run.clients.values():

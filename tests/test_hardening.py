@@ -34,6 +34,7 @@ class Ingest:
     def __init__(self) -> None:
         self.mode = "ok"
         self.items: list[Any] = []
+        self.paths: list[str] = []
         ingest = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -41,6 +42,7 @@ class Ingest:
             disable_nagle_algorithm = True
 
             def do_POST(self) -> None:
+                ingest.paths.append(self.path.split("?")[0])
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.headers.get("Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
@@ -110,6 +112,27 @@ def test_a_failing_ingest_never_slows_or_breaks_the_app(ingest: Ingest, mode: st
     assert ok is (mode == "413")
     if mode == "413":
         assert len(ingest.items) == 400
+
+
+def test_a_heartbeat_never_waits_on_the_ingest_and_each_ping_goes_once_in_order(ingest: Ingest) -> None:
+    ingest.mode = "slow"
+    c = tasalio.Client(key="tsl_sk_x", host=ingest.url, default_integrations=False, request_timeout_ms=500)
+    started = time.monotonic()
+    assert c.with_heartbeat("tok", lambda: 7) == 7
+    assert time.monotonic() - started < 0.25, "the job waited for a ping"
+    assert not c.flush(3000)
+    assert [p for p in ingest.paths if "check-ins" in p] == ["/v1/check-ins/tok/start", "/v1/check-ins/tok"]
+    c.close(100)
+
+
+def test_pings_made_right_before_the_process_ends_are_delivered(ingest: Ingest) -> None:
+    result = run_python("""
+        import tasalio
+        tasalio.init()
+        with tasalio.monitor("tok"):
+            pass
+    """, TASALIO_KEY="tsl_sk_x", TASALIO_HOST=ingest.url)
+    assert [p for p in ingest.paths if "check-ins" in p] == ["/v1/check-ins/tok/start", "/v1/check-ins/tok"], result.stderr
 
 
 def test_the_ingest_recovering_delivers_what_was_held(ingest: Ingest) -> None:

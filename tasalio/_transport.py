@@ -27,6 +27,7 @@ Say = Callable[[str, str, str], None]
 MAX_REQUEST_BYTES = 5 * 1024 * 1024 - 64 * 1024
 MONTHLY_HOLD = 6 * 3600.0
 MAX_ATTEMPTS = 10
+MAX_PINGS = 100
 PENDING, ACCEPTED, FAILED = 0, 1, 2
 
 # Set while the SDK itself is sending, so the outgoing-request instrumentation leaves it alone.
@@ -265,6 +266,7 @@ class Dispatcher:
         self.lock = threading.RLock()
         self.send_lock = threading.Lock()
         self.queues: dict[Stream, list[Entry]] = {s: [] for s in STREAMS}
+        self.pings: list[tuple[str, str, bytes]] = []
         self.reports: Counter[tuple[str, str]] = Counter()
         self.until: dict[str, float] = {}
         self.strikes: dict[str, int] = {}
@@ -274,7 +276,15 @@ class Dispatcher:
         self.reports[(reason, category)] += n
 
     def pending(self) -> int:
-        return sum(len(q) for q in self.queues.values())
+        return sum(len(q) for q in self.queues.values()) + len(self.pings)
+
+    def ping(self, signal: str, url: str, body: bytes) -> bool:
+        with self.lock:
+            if len(self.pings) >= MAX_PINGS:
+                return False
+            self.pings.append((signal, url, body))
+        self.wake()
+        return True
 
     def enqueue(self, stream: Stream, entry: Entry) -> bool:
         with self.lock:
@@ -305,6 +315,7 @@ class Dispatcher:
                     entry.state = FAILED
                     self.count(reason, entry.category)
                 queue.clear()
+            self.pings.clear()
 
     def held(self, stream: Stream) -> bool:
         now = time.monotonic()
@@ -315,6 +326,7 @@ class Dispatcher:
         if not self.send_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             return False
         try:
+            pinged = self._drain_pings(deadline)
             if self.stopped:
                 return False
             with self.lock:
@@ -324,9 +336,31 @@ class Dispatcher:
                 reported |= self._drain_stream(stream, owed, deadline)
             if self.reports and not reported and not self.stopped and not self.held(EVENTS):
                 self._send_report(deadline)
-            return not self.stopped and all(e.state == ACCEPTED for e in owed.values())
+            return pinged and not self.stopped and all(e.state == ACCEPTED for e in owed.values())
         finally:
             self.send_lock.release()
+
+    def _drain_pings(self, deadline: float) -> bool:
+        """Heartbeat pings go in the order they were made, each once: a retried start could land after its finish."""
+        ok = True
+        while time.monotonic() < deadline:
+            with self.lock:
+                if not self.pings:
+                    return ok
+                signal, url, body = self.pings.pop(0)
+            token = sending.set(True)
+            try:
+                headers = {"Content-Type": "text/plain", "User-Agent": USER_AGENT}
+                status = int(self.transport("POST", url, body, headers, max(0.05, min(self.request_timeout, deadline - time.monotonic())))[0])
+            except Exception as error:
+                status = 0
+                self.say("debug", "check_in:network", f"heartbeat ping failed: {error!r}")
+            finally:
+                sending.reset(token)
+            if not 200 <= status < 300:
+                ok = False
+                self.say("warn", f"check_in:{status}", f"a heartbeat ping ({signal or 'ok'}) was not accepted (status {status})")
+        return not self.pings and ok
 
     def _drain_stream(self, stream: Stream, owed: dict[int, Entry], deadline: float) -> bool:
         limit = stream.max_items

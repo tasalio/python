@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import inspect
 import json
@@ -37,7 +36,7 @@ from ._scope import (
     parse_identity,
     parse_traceparent,
 )
-from ._transport import ERRORS, EVENTS, LOGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, HttpTransport, Stream, otlp_attributes, sending
+from ._transport import ERRORS, EVENTS, LOGS, MAX_PINGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, HttpTransport, Stream, otlp_attributes, sending
 
 SPEC = "1.0.0"
 LEVELS = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "error": 17, "fatal": 21}
@@ -965,8 +964,8 @@ class Client:
 
     @guarded()
     def check_in(self, token: object, status: object = "ok", run_id: object = None, body: object = None) -> None:
-        """Pings a heartbeat: "start", "ok", "fail" or an exit code. Never raises, never waits past request_timeout_ms."""
-        if not self._active:
+        """Pings a heartbeat: "start", "ok", "fail" or an exit code. Queued for the sender: never raises, never waits on the network."""
+        if not self._active or self._closed:
             return
         if not isinstance(token, str) or not token or "/" in token:
             self._say("warn", "check_in", "check_in needs the heartbeat's token")
@@ -981,18 +980,9 @@ class Client:
         url = f"{self._dispatcher.host}/v1/check-ins/{urllib.parse.quote(token, safe='')}" + (f"/{signal}" if signal else "")
         if isinstance(run_id, str) and run_id:
             url += "?rid=" + urllib.parse.quote(run_id, safe="")
-        data = truncate(str(body), 10000).encode() if body is not None else b""
-        token_ = sending.set(True)
-        try:
-            headers = {"Content-Type": "text/plain", "User-Agent": USER_AGENT}
-            answer, _, _ = self._dispatcher.transport("POST", url, data, headers, self._dispatcher.request_timeout)
-        except Exception as error:
-            answer = 0
-            self._say("debug", "check_in:network", f"heartbeat ping failed: {error!r}")
-        finally:
-            sending.reset(token_)
-        if not 200 <= int(answer) < 300:
-            self._say("warn", f"check_in:{answer}", f"a heartbeat ping ({signal or 'ok'}) was not accepted (status {answer})")
+        self._ensure_sender()
+        if not self._dispatcher.ping(signal, url, truncate(str(body), 10000).encode() if body is not None else b""):
+            self._say("warn", "check_in:full", f"a heartbeat ping ({signal or 'ok'}) was dropped: {MAX_PINGS} are already waiting to be sent")
 
     def with_heartbeat(self, token: str, fn: Callable[[], Any]) -> Any:
         """Sends start, runs fn, then ok, or fail with the error's message. Returns what fn returns."""
@@ -1002,13 +992,13 @@ class Client:
         run = uuid.uuid4().hex
         if inspect.iscoroutinefunction(fn):
             async def run_async() -> Any:
-                await asyncio.to_thread(self.check_in, token, "start", run)
+                self.check_in(token, "start", run)
                 try:
                     value = await fn()
                 except BaseException as error:
-                    await asyncio.to_thread(self.check_in, token, *_outcome(error), run, _errors.describe(error))
+                    self.check_in(token, *_outcome(error), run, _errors.describe(error))
                     raise
-                await asyncio.to_thread(self.check_in, token, "ok", run)
+                self.check_in(token, "ok", run)
                 return value
 
             return run_async()
