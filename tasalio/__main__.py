@@ -15,10 +15,16 @@ def main(argv: list[str]) -> int:
     return run(tasalio.init(default_integrations=False))
 
 
+SIGNALS = (("error", "errors", "/v1/errors"), ("event", "events", "/v1/batch"), ("log", "logs", "/v1/logs"), ("span", "traces", "/v1/traces"))
+
+
 def run(client: tasalio.Client) -> int:
-    """Sends one of each through client and prints ingest's answers. 0 when all were accepted."""
+    """Sends one of each through client and prints ingest's answers. 0 when every signal that is on was accepted."""
     if not client._active:
-        print("tasalio: nothing sent. Set TASALIO_KEY to the project's secret key (tsl_sk_...).")
+        why = ("Tasalio is switched off (enabled is false)" if not client.options.enabled
+               else "the key is missing, set TASALIO_KEY" if not client.options.key
+               else "run with TASALIO_DEBUG=1 to see why")
+        print(f"nothing was sent: {why}")
         return 1
     answers: list[tuple[str, int, bytes]] = []
     send = client._dispatcher.transport
@@ -28,6 +34,11 @@ def run(client: tasalio.Client) -> int:
         answers.append((urllib.parse.urlsplit(url).path, status, raw))
         return status, response_headers, raw
 
+    def span() -> None:
+        # Sampled whatever traces_sample_rate is: the test is of the setup, not of the rate.
+        client.get_current_scope().sampled = True
+        client.start_span("tasalio test span", lambda: None)
+
     client._dispatcher.transport = transport
     try:
         raise RuntimeError("tasalio test error: this one is on purpose")
@@ -35,18 +46,25 @@ def run(client: tasalio.Client) -> int:
         client.capture_exception(error)
     client.track("tasalio_test", {"source": "python -m tasalio test"})
     client.logger.info("tasalio test log", {"source": "python -m tasalio test"})
-    client.start_span("tasalio test span", lambda: None)
+    client.enter_scope(span)
     ok = client.flush(15000)
-    for product in ("logs", "traces"):
-        if not client.products[product]:
-            print(f"{product:8} not sent: it needs the secret key (tsl_sk_)")
-    names = {"/v1/errors": "error", "/v1/batch": "event", "/v1/logs": "log", "/v1/traces": "span"}
-    for path, status, raw in answers:
-        if path in names:
-            print(f"{names[path]:8} {path:11} {status} {raw.decode('utf-8', 'replace')[:300]}")
-    if not answers:
-        print(f"nothing reached {client.options.host}; run with TASALIO_DEBUG=1 to see why")
-    print("all accepted" if ok else "not everything was accepted; see the answers above")
+    public = client._dispatcher.key.startswith("tsl_pk_")
+    for name, product, path in SIGNALS:
+        got = [(status, raw) for answered, status, raw in answers if answered == path]
+        if not getattr(client.options, product):
+            print(f"{name:8} off: the {product} option is false")
+        elif public and product in ("logs", "traces"):
+            ok = False
+            print(f"{name:8} not sent: logs and spans need the secret key (tsl_sk_...)")
+        elif not client.products[product]:
+            print(f"{name:8} off: switched off in the project's settings")
+        elif not got:
+            ok = False
+            print(f"{name:8} not sent; run with TASALIO_DEBUG=1 to see why")
+        else:
+            for status, raw in got:
+                print(f"{name:8} {path:11} {status} {raw.decode('utf-8', 'replace')[:300]}")
+    print("all accepted" if ok else "not everything was accepted; see the lines above")
     client.close()
     return 0 if ok else 1
 

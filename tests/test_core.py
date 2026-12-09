@@ -212,6 +212,58 @@ def test_public_key_sends_errors_and_events_but_not_logs_or_traces() -> None:
     assert any("secret key" in line for line in lines)
 
 
+def test_the_self_test_says_whether_tasalio_is_switched_off_or_has_no_key(capsys: Any, monkeypatch: Any) -> None:
+    from tasalio.__main__ import run
+
+    monkeypatch.delenv("TASALIO_KEY", raising=False)
+    assert run(tasalio.Client(key="tsl_sk_test", enabled=False)) == 1
+    assert run(tasalio.Client(enabled=False)) == 1
+    assert run(tasalio.Client(logger=type("L", (), {"error": lambda self, m: None})())) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "nothing was sent: Tasalio is switched off (enabled is false)",
+        "nothing was sent: Tasalio is switched off (enabled is false)",
+        "nothing was sent: the key is missing, set TASALIO_KEY",
+    ]
+
+
+def test_the_self_test_answers_for_each_signal_that_is_on(capsys: Any) -> None:
+    from tasalio.__main__ import run
+
+    accepted = '202 {"received":1,"rejected":0,"errors":[]}'
+    assert run(client(Recorder(), logs=False, traces_sample_rate=0)) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"error    /v1/errors  {accepted}",
+        f"event    /v1/batch   {accepted}",
+        "log      off: the logs option is false",
+        "span     /v1/traces  200 {}",
+        "all accepted",
+    ]
+
+    assert run(tasalio.Client(key="tsl_pk_public", host="https://h", transport=Recorder(), default_integrations=False, traces=False,
+                              logger=type("L", (), {"warning": lambda self, m: None})())) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"error    /v1/errors  {accepted}",
+        f"event    /v1/batch   {accepted}",
+        "log      not sent: logs and spans need the secret key (tsl_sk_...)",
+        "span     off: the traces option is false",
+        "not everything was accepted; see the lines above",
+    ]
+
+    class TracesOffForTheProject(Recorder):
+        def __call__(self, method: str, url: str, *rest: Any) -> tuple[int, dict[str, str], bytes]:
+            answer = super().__call__(method, url, *rest)
+            return (200, {}, b'{"services": {"traces": false}}') if url.endswith("/v1/config") else answer
+
+    assert run(client(TracesOffForTheProject())) == 0
+    assert capsys.readouterr().out.splitlines()[3:] == ["span     off: switched off in the project's settings", "all accepted"]
+
+    refused = Recorder()
+    assert run(client(lambda method, url, *rest: (400, {}, b"{}") if url.endswith("/v1/logs") else refused(method, url, *rest))) == 1
+    assert capsys.readouterr().out.splitlines()[2:] == [
+        "log      /v1/logs    400 {}", "span     /v1/traces  200 {}", "not everything was accepted; see the lines above",
+    ]
+
+
 def test_calls_before_init_are_quiet_no_ops(caplog: Any) -> None:
     tasalio._client = None
     tasalio._warned = False

@@ -219,8 +219,10 @@ TASALIO_KEY=tsl_sk_... python -m tasalio test
 ```
 
 sends an error, an event, a log and a span, and prints what ingest answered for each. Django has the
-same as `python manage.py tasalio_test`. With `debug=True` (or `TASALIO_DEBUG=1`) the SDK logs every
-drop, hold, retry and answer from ingest to the `tasalio` logger.
+same as `python manage.py tasalio_test`. It exits 1 when one was refused or not sent, or when Tasalio
+is switched off or has no key, and says which. A signal you switched off (`logs=False`) is printed as
+off and does not fail it. With `debug=True` (or `TASALIO_DEBUG=1`) the SDK logs every drop, hold,
+retry and answer from ingest to the `tasalio` logger.
 
 ## Networks
 
