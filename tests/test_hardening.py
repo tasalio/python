@@ -35,6 +35,7 @@ class Ingest:
         self.mode = "ok"
         self.items: list[Any] = []
         self.paths: list[str] = []
+        self.stopped = threading.Event()
         ingest = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -56,8 +57,8 @@ class Ingest:
                     self.wfile.write(b"\x00\xffnot http at all\r\n\r\n")
                     self.close_connection = True
                     return
-                if mode == "slow":
-                    time.sleep(10)
+                if mode == "slow" and ingest.stopped.wait(10):
+                    return
                 items = body.get("batch") or body.get("errors") or []
                 status = {"500": 500, "429": 429}.get(mode, 413 if mode == "413" and len(items) > 10 else 202)
                 if status == 202:
@@ -85,6 +86,7 @@ class Ingest:
 def ingest() -> Iterator[Ingest]:
     stub = Ingest()
     yield stub
+    stub.stopped.set()
     stub.server.shutdown()
 
 
