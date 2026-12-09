@@ -3,6 +3,9 @@ on:
   push: {branches: [main]}
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -62,19 +65,12 @@ jobs:
       - run: pip install build && python -m build
 
   spec:
-    # tasalio/spec is private: this job needs a SPEC_TOKEN secret with read access to it.
     runs-on: ubuntu-latest
-    env:
-      HAS_SPEC_TOKEN: ${{ secrets.SPEC_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v5
-      - if: env.HAS_SPEC_TOKEN != 'true'
-        run: echo "::warning::SPEC_TOKEN is not set, so the spec copy check was skipped"
-      - if: env.HAS_SPEC_TOKEN == 'true'
-        uses: actions/checkout@v5
-        with: {repository: tasalio/spec, path: .spec, token: "${{ secrets.SPEC_TOKEN }}"}
-      - if: env.HAS_SPEC_TOKEN == 'true'
-        run: .spec/bin/sync --check .
+      - uses: actions/checkout@v5
+        with: {repository: tasalio/spec, path: .spec}
+      - run: .spec/bin/sync --check .
 
   sdk-apps-plan:
     runs-on: ubuntu-latest
