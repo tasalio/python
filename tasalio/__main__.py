@@ -34,19 +34,16 @@ def run(client: tasalio.Client) -> int:
         answers.append((urllib.parse.urlsplit(url).path, status, raw))
         return status, response_headers, raw
 
-    def span() -> None:
-        # Sampled whatever traces_sample_rate is: the test is of the setup, not of the rate.
-        client.get_current_scope().sampled = True
-        client.start_span("tasalio test span", lambda: None)
-
     client._dispatcher.transport = transport
+    client._unsampled = True
     try:
         raise RuntimeError("tasalio test error: this one is on purpose")
     except RuntimeError as error:
         client.capture_exception(error)
     client.track("tasalio_test", {"source": "python -m tasalio test"})
     client.logger.info("tasalio test log", {"source": "python -m tasalio test"})
-    client.enter_scope(span)
+    client.enter_scope(lambda: client.start_span("tasalio test span", lambda: None))
+    client._unsampled = False
     ok = client.flush(15000)
     public = client._dispatcher.key.startswith("tsl_pk_")
     for name, product, path in SIGNALS:

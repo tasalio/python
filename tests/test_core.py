@@ -230,7 +230,7 @@ def test_the_self_test_answers_for_each_signal_that_is_on(capsys: Any) -> None:
     from tasalio.__main__ import run
 
     accepted = '202 {"received":1,"rejected":0,"errors":[]}'
-    assert run(client(Recorder(), logs=False, traces_sample_rate=0)) == 0
+    assert run(client(Recorder(), logs=False, error_sample_rate=0, event_sample_rate=0, traces_sample_rate=0)) == 0
     assert capsys.readouterr().out.splitlines() == [
         f"error    /v1/errors  {accepted}",
         f"event    /v1/batch   {accepted}",

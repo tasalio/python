@@ -85,7 +85,7 @@ def _sampler(client: Client) -> Any:
     class TasalioSampler(Sampler):
         def should_sample(self, parent_context: Any, trace_id: int, name: str, *args: Any, **kwargs: Any) -> SamplingResult:
             parent = trace.get_current_span(parent_context).get_span_context()
-            keep = parent.trace_flags.sampled if parent.is_valid else fnv1a(format(trace_id, "032x")) < client.rates["traces"]
+            keep = parent.trace_flags.sampled if parent.is_valid else client._unsampled or fnv1a(format(trace_id, "032x")) < client.rates["traces"]
             return SamplingResult(Decision.RECORD_AND_SAMPLE if keep else Decision.DROP)
 
         def get_description(self) -> str:

@@ -159,6 +159,8 @@ class Client:
         self.logger = Logger(self)
         self._active = False
         self._closed = False
+        # python -m tasalio test sets it: its own signals are sent whatever the sample rates are.
+        self._unsampled = False
         self._close_result: bool | None = None
         self._close_lock = threading.Lock()
         self._sender_lock = threading.RLock()
@@ -544,7 +546,7 @@ class Client:
             else:
                 trace_id, parent_id, sampled = scope.trace_id, scope.parent_span_id, scope.sampled
             if sampled is None:
-                sampled = fnv1a(trace_id) < self.rates["traces"] if self._active else False
+                sampled = self._unsampled or fnv1a(trace_id) < self.rates["traces"] if self._active else False
                 if scope is not self._root:
                     scope.sampled = sampled
             recording = sampled and self._active and self.products["traces"] and self._otel_tracer is None
@@ -890,7 +892,7 @@ class Client:
             if result is None:
                 return None
             item = result
-        if rate < 1 and not ((fnv1a(unit) if unit is not None else random.random()) < rate):
+        if rate < 1 and not self._unsampled and not ((fnv1a(unit) if unit is not None else random.random()) < rate):
             self._count("sample_rate", category)
             return None
         return item
