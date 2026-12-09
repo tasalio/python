@@ -39,7 +39,7 @@ from ._scope import (
 )
 from ._transport import ERRORS, EVENTS, LOGS, MAX_PINGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, HttpTransport, Stream, otlp_attributes, sending
 
-SPEC = "1.3.0"
+SPEC = "1.4.0"
 LEVELS = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "error": 17, "fatal": 21}
 ERROR_LEVELS = ("fatal", "error", "warning", "info")
 
@@ -354,7 +354,8 @@ class Client:
             d = self._dispatcher
             token = sending.set(True)
             try:
-                status, headers, raw = d.transport("GET", d.host + "/v1/config", b"", {"X-Tasalio-Key": d.key, "User-Agent": USER_AGENT}, d.request_timeout)
+                status, headers, raw = d.transport("GET", d.host + "/v1/config", b"", {"Authorization": f"Bearer {d.key}", "User-Agent": USER_AGENT},
+                                                   d.request_timeout)
             finally:
                 sending.reset(token)
             body = json.loads(raw) if 200 <= int(status) < 300 and raw else None

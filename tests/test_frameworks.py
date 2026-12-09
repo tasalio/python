@@ -226,7 +226,7 @@ def test_asgi_frameworks(kind: str) -> None:
         app = Starlette(routes=[Route("/items/{item_id}", item), Route("/boom", boom), Route("/gone", gone)], middleware=[Middleware(TasalioMiddleware)])
     web = TestClient(app, raise_server_exceptions=False)
     assert web.get("/items/5").status_code == 200
-    assert web.get("/boom", headers={"X-Tasalio-Key": "tsl_sk_1", "Referer": "https://a.test/u/dana@example.com?q=1"}).status_code == 500
+    assert web.get("/boom", headers={"X-Shopify-Access-Token": "shpat_1", "Referer": "https://a.test/u/dana@example.com?q=1"}).status_code == 500
     assert web.get("/gone").status_code == 404
     assert c.flush()
     spans = {s["name"]: s for s in recorder.items("/v1/traces")}
@@ -235,7 +235,7 @@ def test_asgi_frameworks(kind: str) -> None:
     assert attrs(spans["GET /items/{item_id}"])["url.path"] == "/items/{item_id}"
     [error] = recorder.items("/v1/errors")
     assert error["exceptions"][0]["value"] == f"{kind} boom"
-    assert error["request"]["headers"]["referer"] == "https://a.test/u/*" and "x-tasalio-key" not in error["request"]["headers"]
+    assert error["request"]["headers"]["referer"] == "https://a.test/u/*" and "x-shopify-access-token" not in error["request"]["headers"]
 
 
 def test_celery() -> None:

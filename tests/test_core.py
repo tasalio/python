@@ -91,12 +91,12 @@ def test_transport_adds_no_headers_of_its_own_and_keeps_the_connection(local_ser
     base, seen = local_server
     transport = HttpTransport(base, None, lambda *a: None)
     for _ in range(3):
-        assert transport("GET", base + "/v1/config", b"", {"X-Tasalio-Key": "k"}, 5)[0] == 200
-    assert set(seen[0]) - {"host", "accept-encoding", "port"} == {"x-tasalio-key"}
+        assert transport("GET", base + "/v1/config", b"", {"Authorization": "Bearer k"}, 5)[0] == 200
+    assert set(seen[0]) - {"host", "accept-encoding", "port"} == {"authorization"}
     assert len({h["port"] for h in seen}) == 1
 
 
-def test_every_request_names_the_sdk_in_user_agent() -> None:
+def test_every_request_names_the_sdk_and_only_pings_go_without_the_bearer_key() -> None:
     recorder = Recorder()
     c = client(recorder)
     c.capture_exception(RuntimeError("boom"))
@@ -107,6 +107,9 @@ def test_every_request_names_the_sdk_in_user_agent() -> None:
     assert c.flush(2000)
     assert {"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"} <= set(recorder.paths())
     assert {r["headers"]["User-Agent"] for r in recorder.requests} == {f"tasalio-python/{tasalio.VERSION}"}
+    assert {(r["path"], r["headers"].get("Authorization")) for r in recorder.requests} == {
+        *((p, "Bearer tsl_sk_test") for p in ("/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces")), ("/v1/check-ins/nightly", None)}
+    assert not any("X-Tasalio-Key" in r["headers"] for r in recorder.requests)
 
 
 def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, monkeypatch: Any) -> None:
@@ -185,7 +188,7 @@ def test_monitor_decorator_context_manager_and_async() -> None:
     assert c.flush()
     urls = [r["url"].split("/v1/check-ins/")[1].split("?")[0] for r in recorder.requests if "check-ins" in r["url"]]
     assert urls == ["tok-a/start", "tok-a", "tok-b/start", "tok-b", "tok-c/start", "tok-c/3"]
-    assert not any("X-Tasalio-Key" in r["headers"] for r in recorder.requests if "check-ins" in r["url"])
+    assert not any({"Authorization", "X-Tasalio-Key"} & set(r["headers"]) for r in recorder.requests if "check-ins" in r["url"])
 
 
 def test_serverless_flushes_before_returning() -> None:
