@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 USER_AGENT = "tasalio-python/" + VERSION
 
 Transport = Callable[[str, str, bytes, Mapping[str, str], float], "tuple[int, Mapping[str, str], bytes]"]
@@ -553,7 +553,7 @@ class Dispatcher:
             self._commit(taken)
 
     def _send(self, path: str, body: bytes, use_gzip: bool, deadline: float) -> tuple[int, Mapping[str, str], bytes]:
-        headers = {"Content-Type": "application/json", "X-Tasalio-Key": self.key, "User-Agent": USER_AGENT}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}", "User-Agent": USER_AGENT}
         if use_gzip and len(body) > 1024:
             body = gzip.compress(body, 6)
             headers["Content-Encoding"] = "gzip"
