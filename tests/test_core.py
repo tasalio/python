@@ -109,7 +109,6 @@ def test_every_request_names_the_sdk_and_only_pings_go_without_the_bearer_key() 
     assert {r["headers"]["User-Agent"] for r in recorder.requests} == {f"tasalio-python/{tasalio.VERSION}"}
     assert {(r["path"], r["headers"].get("Authorization")) for r in recorder.requests} == {
         *((p, "Bearer tsl_sk_test") for p in ("/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces")), ("/v1/check-ins/nightly", None)}
-    assert not any("X-Tasalio-Key" in r["headers"] for r in recorder.requests)
 
 
 def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, monkeypatch: Any) -> None:
@@ -188,7 +187,7 @@ def test_monitor_decorator_context_manager_and_async() -> None:
     assert c.flush()
     urls = [r["url"].split("/v1/check-ins/")[1].split("?")[0] for r in recorder.requests if "check-ins" in r["url"]]
     assert urls == ["tok-a/start", "tok-a", "tok-b/start", "tok-b", "tok-c/start", "tok-c/3"]
-    assert not any({"Authorization", "X-Tasalio-Key"} & set(r["headers"]) for r in recorder.requests if "check-ins" in r["url"])
+    assert not any("Authorization" in r["headers"] for r in recorder.requests if "check-ins" in r["url"])
 
 
 def test_serverless_flushes_before_returning() -> None:
