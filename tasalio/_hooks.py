@@ -9,8 +9,10 @@ import http.client
 import importlib.util
 import logging
 import os
+import signal
 import sys
 import threading
+import time
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -163,11 +165,38 @@ def at_exit(client: Client) -> Callable[[], None]:
     return _join("atexit", client, install)
 
 
+def signals(client: Client) -> Callable[[], None] | None:
+    """SIGTERM and SIGINT flush what is queued, then do what they would have done. Never over a handler of the app's own."""
+    if not client.options.handle_signals or threading.current_thread() is not threading.main_thread():
+        return None
+
+    def install() -> None:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            # Python's own SIGINT handler raises KeyboardInterrupt, and the exit that follows flushes through atexit.
+            if signal.getsignal(number) is signal.SIG_DFL:
+                signal.signal(number, _on_signal)
+
+    return _join("signals", client, install)
+
+
+def _on_signal(number: int, frame: Any) -> None:
+    try:
+        users = _users_of("signals")
+        deadline = time.monotonic() + max((c.options.shutdown_timeout_ms for c in users), default=0) / 1000
+        for client in users:
+            client._fail_runs()
+            client.flush(max(1.0, (deadline - time.monotonic()) * 1000))
+    except Exception:
+        pass
+    signal.signal(number, signal.SIG_DFL)
+    signal.raise_signal(number)
+
+
 def logs(client: Client) -> Callable[[], None]:
-    """Every logger's records at INFO and above, whatever handlers dictConfig leaves, and loggers with propagate off."""
+    """Every logger's records at log_level and above, whatever handlers dictConfig leaves, and loggers with propagate off."""
     from ._logs import LoggingHandler
 
-    client._log_handler = LoggingHandler(logging.INFO, client)
+    client._log_handler = LoggingHandler(logging.NOTSET, client)
 
     def install() -> None:
         original = logging.Logger.callHandlers
@@ -177,7 +206,7 @@ def logs(client: Client) -> Callable[[], None]:
                 original(self, record)
             finally:
                 try:
-                    if record.levelno >= logging.INFO and not sending.get():
+                    if not sending.get():
                         for c in _users_of("logging"):
                             c._log_handler.handle(record)
                 except Exception:
@@ -207,7 +236,7 @@ def otel(client: Client) -> Callable[[], None] | None:
 
 BUILTIN: dict[str, Callable[[Client], Callable[[], None] | None]] = {
     "excepthook": excepthook, "threading": threads, "asyncio": asyncio_tasks, "unraisable": unraisable, "atexit": at_exit,
-    "logging": logs, "http": outgoing, "otel": otel,
+    "logging": logs, "http": outgoing, "otel": otel, "signals": signals,
 }
 
 

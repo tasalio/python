@@ -5,7 +5,7 @@ import warnings
 from typing import Any
 
 import pytest
-from spec_runner import MANIFEST, execute, load
+from spec_runner import ENDING, MANIFEST, execute, execute_apart, load
 
 CAPABILITIES = set(MANIFEST["capabilities"])
 
@@ -22,9 +22,17 @@ def cases(*files: str) -> list[Any]:
     return out
 
 
-@pytest.mark.parametrize("case", cases("scenarios", "otlp", "heartbeats", "config"))
+@pytest.mark.parametrize("case", cases("scenarios", "otlp", "config", "redaction"))
 def test_scenario(case: dict[str, Any]) -> None:
-    asyncio.run(execute(case))
+    if any(step["do"] in ENDING for step in case["steps"]):
+        execute_apart(case)
+    else:
+        asyncio.run(execute(case))
+
+
+@pytest.mark.parametrize("case", cases("heartbeats"))
+def test_heartbeat(case: dict[str, Any]) -> None:
+    asyncio.run(execute(case, heartbeats=True))
 
 
 @pytest.mark.parametrize("case", cases("hostile"))

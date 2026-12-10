@@ -257,16 +257,17 @@ def test_celery() -> None:
     def fail() -> None:
         raise ValueError("job failed")
 
-    assert ok.apply(headers={"tasalio_heartbeat": "tok1"}).get() == "done"
-    fail.apply(headers={"tasalio_heartbeat": "tok2"})
+    assert ok.apply(headers={"tasalio_heartbeat": "job-ok"}).get() == "done"
+    fail.apply(headers={"tasalio_heartbeat": "job-fail"})
     assert c.flush()
     spans = {s["name"]: s for s in recorder.items("/v1/traces")}
     assert spans["jobs.ok"]["kind"] == 5 and attrs(spans["jobs.ok"])["messaging.system"] == "celery"
     assert spans["jobs.fail"]["status"]["code"] == 2
     [error] = recorder.items("/v1/errors")
     assert error["mechanism"]["type"] == "job" and error["context"]["celery"]["task"] == "jobs.fail"
-    pings = [r["url"].split("/v1/check-ins/")[1] for r in recorder.requests if "/v1/check-ins/" in r["url"]]
-    assert [p.split("?")[0] for p in pings] == ["tok1/start", "tok1", "tok2/start", "tok2/fail"]
+    pings = [r["body"] for r in recorder.requests if r["path"] == "/v1/check-ins"]
+    assert [(p["handle"], p["status"]) for p in pings] == [("job-ok", "start"), ("job-ok", "ok"), ("job-fail", "start"), ("job-fail", "fail")]
+    assert pings[0]["runId"] == pings[1]["runId"] and pings[3]["output"] == "ValueError: job failed"
 
 
 def test_logging_handler_turns_exceptions_into_errors() -> None:
@@ -288,7 +289,7 @@ def test_logging_handler_turns_exceptions_into_errors() -> None:
     assert c.flush()
     logs = recorder.items("/v1/logs")
     assert [(r["body"]["stringValue"], r["severityText"]) for r in logs] == [
-        ("charging card", "info"), ("charge failed", "error"), ("plain warning", "warn")]
+        ("charging card", "info"), ("charge failed", "error"), ("plain warning", "warning")]
     assert attrs(logs[0])["order"] == 7 and attrs(logs[0])["password"] == "[Filtered]"
     assert attrs(logs[1])["exception.type"] == "KeyError"
     [error] = recorder.items("/v1/errors")

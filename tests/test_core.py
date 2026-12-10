@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import http.server
 import json
 import os
@@ -103,12 +104,15 @@ def test_every_request_names_the_sdk_and_only_pings_go_without_the_bearer_key() 
     c.track("signed_up")
     c.logger.info("hello")
     c.start_span("work", lambda: None)
+    token = "0123456789abcdef0123456789abcdef"
     c.check_in("nightly", "ok")
+    c.check_in(token, "ok")
     assert c.flush(2000)
-    assert {"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"} <= set(recorder.paths())
+    keyed = ("/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins")
+    assert {*keyed, f"/v1/check-ins/{token}"} <= set(recorder.paths())
     assert {r["headers"]["User-Agent"] for r in recorder.requests} == {f"tasalio-python/{tasalio.VERSION}"}
     assert {(r["path"], r["headers"].get("Authorization")) for r in recorder.requests} == {
-        *((p, "Bearer tsl_sk_test") for p in ("/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces")), ("/v1/check-ins/nightly", None)}
+        *((p, "Bearer tsl_sk_test") for p in keyed), (f"/v1/check-ins/{token}", None)}
 
 
 def test_a_patch_that_fails_leaves_the_host_request_alone(local_server: Any, monkeypatch: Any) -> None:
@@ -172,22 +176,28 @@ def test_monitor_decorator_context_manager_and_async() -> None:
     c = client(recorder)
     tasalio._client = c
 
-    @tasalio.monitor("tok-a")
+    @tasalio.monitor("job-a", schedule="0 3 * * *", grace=10)
     def job(x: int) -> int:
         return x * 2
 
-    @tasalio.monitor("tok-b")
+    @tasalio.monitor("job-b")
     async def async_job() -> str:
         return "ok"
 
     assert job(4) == 8
     assert asyncio.run(async_job()) == "ok"
-    with pytest.raises(SystemExit), tasalio.monitor("tok-c"):
+    with pytest.raises(SystemExit), tasalio.monitor("job-c"):
         sys.exit(3)
+    with pytest.raises(SystemExit), tasalio.monitor("job-d"):
+        sys.exit(256)
     assert c.flush()
-    urls = [r["url"].split("/v1/check-ins/")[1].split("?")[0] for r in recorder.requests if "check-ins" in r["url"]]
-    assert urls == ["tok-a/start", "tok-a", "tok-b/start", "tok-b", "tok-c/start", "tok-c/3"]
-    assert not any("Authorization" in r["headers"] for r in recorder.requests if "check-ins" in r["url"])
+    sent = [r["body"] for r in recorder.requests if r["path"] == "/v1/check-ins"]
+    assert [(b["handle"], b["status"], b.get("exitCode")) for b in sent] == [
+        ("job-a", "start", None), ("job-a", "ok", None), ("job-b", "start", None), ("job-b", "ok", None),
+        ("job-c", "start", None), ("job-c", "fail", 3), ("job-d", "start", None), ("job-d", "fail", None)]
+    assert [b.get("monitor") for b in sent[:3]] == [{"schedule": "0 3 * * *", "grace": 10}, None, None]
+    assert sent[0]["runId"] == sent[1]["runId"] != sent[2]["runId"] and sent[1]["durationMs"] >= 0
+    assert {b["environment"] for b in sent} == {"production"}
 
 
 def test_serverless_flushes_before_returning() -> None:
@@ -380,3 +390,269 @@ def test_every_surface_redacts_sensitive_keys() -> None:
     assert attrs(span)["session.id"] == "s9" and attrs(span)["device.id"] == "d9" and attrs(span)["user.id"] == "u1"
     [log] = recorder.items("/v1/logs")
     assert attrs(log)["secret"] == "[Filtered]" and attrs(log)["plan"] == "[Filtered]"
+
+
+def html(*args: Any) -> tuple[int, dict[str, str], bytes]:
+    return 200, {"Content-Type": "text/html; charset=utf-8"}, b"<html>Sign in to the hotel Wi-Fi</html>"
+
+
+def test_html_is_never_ingests_answer() -> None:
+    c = tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=html, default_integrations=False)
+    c.track("kept")
+    assert not c.flush() and not c.flush()
+    d = c._dispatcher
+    [entry] = d.queues[next(s for s in d.queues if s.path == "/v1/batch")]
+    assert entry.attempts == 0 and not d.stopped and d.strikes == {}
+    assert 290 < d.until["event"] - time.monotonic() <= 300
+    c.close(100)
+
+
+def test_the_queue_is_capped_by_bytes_spans_first_then_logs_then_events_and_an_error_last() -> None:
+    recorder = Recorder()
+    c = client(recorder, max_queue_bytes=60_000, flush_at=1_000_000, flush_interval_ms=3_600_000)
+    c.capture_message("kept to the end")
+    c.start_span("first to go", lambda: None)
+    c.logger.info("second to go")
+    for i in range(40):
+        c.track("event", {"n": i, **{f"pad{k}": "x" * 200 for k in range(10)}})
+    d = c._dispatcher
+    sizes = {s.path: len(q) for s, q in d.queues.items()}
+    assert sizes["/v1/errors"] == 1 and sizes["/v1/traces"] == 0 and sizes["/v1/logs"] == 0 and 0 < sizes["/v1/batch"] < 40
+    assert d.bytes <= 60_000 and d.bytes == sum(len(e.json) for q in d.queues.values() for e in q)
+    assert {k: v for k, v in d.reports.items() if k[0] == "queue_overflow"} == {
+        ("queue_overflow", "span"): 1, ("queue_overflow", "log"): 1, ("queue_overflow", "event"): 40 - sizes["/v1/batch"]}
+    c.logger.info("x" * 5000)
+    assert len(d.queues[next(s for s in d.queues if s.path == "/v1/logs")]) == 0, "a log that finds no log or span to evict is itself dropped"
+    assert c.flush()
+    assert [e["name"] for e in recorder.items("/v1/batch")] == ["event"] * sizes["/v1/batch"]
+
+
+def test_the_batch_halves_after_a_timeout_and_returns_after_an_acceptance() -> None:
+    sizes: list[int] = []
+    down = [True, True, False, False]
+
+    def transport(method: str, url: str, body: bytes, headers: Any, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if "/v1/batch" not in url:
+            return 200, {}, b"{}"
+        sizes.append(len(json.loads(gzip.decompress(body) if headers.get("Content-Encoding") else body)["batch"]))
+        if down and down.pop(0):
+            raise TimeoutError("slow link")
+        return 202, {}, b"{}"
+
+    c = tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=transport, default_integrations=False,
+                       max_batch_size=40, flush_at=1_000_000, flush_interval_ms=3_600_000)
+    for _ in range(100):
+        c.track("e")
+    assert not c.flush(50) and not c.flush(50)
+    assert c.flush(500)
+    assert sizes == [40, 20, 10, 40, 40, 10]
+    c.close(100)
+
+
+def test_requests_say_when_they_were_built_and_what_the_sdk_cost() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    c.track("a")
+    c.capture_message("b")
+    assert c.flush()
+    bodies = {r["path"]: r["body"] for r in recorder.requests if r["path"] in ("/v1/batch", "/v1/errors")}
+    assert all(abs(time.time() - time.mktime(time.strptime(b["sent_at"][:19], "%Y-%m-%dT%H:%M:%S")) + time.timezone) < 5 for b in bodies.values())
+    overhead = bodies["/v1/errors"]["client_report"]["overhead"]
+    assert overhead["queue_high_water"] == 2 and overhead.keys() <= {"init_ms", "queue_high_water", "requests", "bytes_raw", "bytes_sent"}
+    assert "client_report" not in bodies["/v1/batch"], "overhead is reported once a minute, not with every request"
+
+
+def test_one_error_shape_is_sent_at_most_max_errors_per_minute() -> None:
+    recorder = Recorder()
+    c = client(recorder, max_errors_per_minute=3)
+
+    def fail(i: int) -> None:
+        try:
+            raise ValueError("storm")
+        except ValueError as error:
+            c._recent.clear()
+            c.capture_exception(error, {"user_id": f"u{i}"})
+
+    for i in range(10):
+        fail(i)
+    c.capture_message("another shape")
+    assert c.flush()
+    assert [e["exceptions"][0]["value"] for e in recorder.items("/v1/errors")] == ["storm"] * 3 + ["another shape"]
+    assert c._dispatcher.reports == {} and len(c._shapes) == 2
+    for i in range(60):
+        c.capture_message(f"shape {i}")
+    assert len(c._shapes) == 50
+
+
+def test_a_bot_gets_no_trace_and_what_it_breaks_is_still_captured() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    for n, agent in enumerate(("Mozilla/5.0 (compatible; Googlebot/2.1)", "tasalio-uptime/1.0", "Mozilla/5.0 Firefox/130")):
+        unit = c._begin_request({"user-agent": agent, "traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"}, "GET", "https", "app.test", "/")
+        c.capture_message(f"broke for visitor {n}")
+        unit.finish()
+    assert c.flush()
+    assert len(recorder.items("/v1/traces")) == 1 and len(recorder.items("/v1/errors")) == 3
+
+
+def test_an_exception_that_was_never_thrown_gets_the_capture_sites_stack() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    c.capture_exception(ValueError("made, not raised"))
+    assert c.flush()
+    [error] = recorder.items("/v1/errors")
+    assert error["mechanism"]["synthetic"] is True
+    assert error["exceptions"][0]["stack"][-1]["function"] == "test_an_exception_that_was_never_thrown_gets_the_capture_sites_stack"
+
+
+def test_source_context_is_bounded_and_redacted(tmp_path: Any) -> None:
+    def raised(source: str, path: Any) -> Exception:
+        path.write_text(source)
+        try:
+            exec(compile("\n\nraise ValueError('x')", str(path), "exec"), {"__name__": "app"})
+        except ValueError as error:
+            return error
+        raise AssertionError
+
+    recorder = Recorder()
+    c = client(recorder)
+    c.capture_exception(raised("a = 1\nAPI_KEY = 'sk_test_abcdefghij12'\nraise ValueError('x')  # " + "y" * 400 + "\nb = 2\n", tmp_path / "small.py"))
+    c.capture_exception(raised("#" * 2_100_000 + "\n\nraise ValueError('x')\n", tmp_path / "large.py"))
+    fifo = tmp_path / "fifo.py"
+    os.mkfifo(fifo)
+    c.capture_exception(raised_from(str(fifo)))
+    assert c.flush()
+    small, large, pipe = (e["exceptions"][0]["stack"][-1] for e in recorder.items("/v1/errors"))
+    assert small["pre_context"] == ["a = 1", "API_KEY = '[Filtered]'"] and small["post_context"] == ["b = 2"]
+    assert len(small["context_line"]) == 256 and small["context_line"].startswith("raise ValueError('x')")
+    assert "context_line" not in large and "context_line" not in pipe
+    off = client(recorder, source_context_lines=0)
+    off.capture_exception(raised("a = 1\nb = 2\nraise ValueError('x')\n", tmp_path / "off.py"))
+    assert off.flush()
+    assert "context_line" not in recorder.items("/v1/errors")[-1]["exceptions"][0]["stack"][-1]
+
+
+def raised_from(path: str) -> Exception:
+    try:
+        exec(compile("\n\nraise ValueError('y')", path, "exec"), {"__name__": "app"})
+    except ValueError as error:
+        return error
+    raise AssertionError
+
+
+def test_the_host_name_is_sent_only_as_server_name() -> None:
+    recorder = Recorder()
+    c = client(recorder, server_name="web-1")
+    c.track("a")
+    c.logger.info("b")
+    assert c.flush()
+    resource = attrs(next(r for r in recorder.requests if r["path"] == "/v1/logs")["body"]["resourceLogs"][0]["resource"])
+    assert resource["host.name"] == "web-1" and resource["process.pid"] == os.getpid()
+    assert next(r for r in recorder.requests if r["path"] == "/v1/batch")["body"]["context"]["$server_name"] == "web-1"
+    plain = Recorder()
+    c = client(plain)
+    c.logger.info("b")
+    assert c.flush()
+    assert "host.name" not in attrs(plain.requests[-1]["body"]["resourceLogs"][0]["resource"])
+
+
+def test_a_timestamp_from_the_caller_is_sent_as_given() -> None:
+    import datetime
+
+    recorder = Recorder()
+    c = client(recorder)
+    c.track("a", {}, {"timestamp": "2026-12-01T10:00:00+01:00"})
+    c.track("b", {}, {"timestamp": datetime.datetime(2026, 12, 1, 9, 0, 0, 123456, tzinfo=datetime.timezone.utc), "event_id": "not a uuid"})
+    c.capture_message("c", {"timestamp": "2026-12-01T09:00:00.5Z"})
+    assert c.flush()
+    assert [e["timestamp"] for e in recorder.items("/v1/batch")] == ["2026-12-01T09:00:00.000Z", "2026-12-01T09:00:00.123Z"]
+    assert recorder.items("/v1/errors")[0]["timestamp"] == "2026-12-01T09:00:00.500Z"
+    assert len(recorder.items("/v1/batch")[1]["event_id"]) == 36
+
+
+def test_start_heartbeat_is_one_per_handle_and_a_run_left_open_fails_at_close() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    beat = c.start_heartbeat("worker", {"interval_ms": 1})
+    assert c.start_heartbeat("worker") is beat and beat.interval == 30
+    beat.stop()
+    assert c.start_heartbeat("worker") is not beat
+    unfinished = tasalio.monitor("nightly")
+    tasalio._client = c
+    unfinished.__enter__()
+    assert c.close()
+    sent = [(r["body"]["handle"], r["body"]["status"]) for r in recorder.requests if r["path"] == "/v1/check-ins"]
+    assert sent == [("worker", "ok"), ("worker", "ok"), ("nightly", "start"), ("nightly", "fail")]
+    assert c._beat() == float("inf") and tasalio.start_heartbeat("after close").interval == 60
+
+
+def test_a_heartbeat_run_is_a_unit_of_work() -> None:
+    recorder = Recorder()
+    c = client(recorder)
+    c.set_tag("outer", "1")
+
+    def job() -> None:
+        c.set_tag("inner", "1")
+        c.track("ran")
+
+    c.with_heartbeat("nightly", job)
+    c.capture_message("after")
+    assert c.flush()
+    assert recorder.items("/v1/errors")[0]["tags"] == {"outer": "1"}
+    start = next(r["body"] for r in recorder.requests if r["path"] == "/v1/check-ins")
+    assert len(start["traceId"]) == 32 and start["runId"].count("-") == 4
+
+
+def test_the_apps_own_signal_handler_is_left_alone_and_handle_signals_turns_it_off() -> None:
+    result = run_python("""
+        import signal, tasalio
+        own = lambda number, frame: None
+        signal.signal(signal.SIGTERM, own)
+        tasalio.init(key="tsl_sk_x", host="http://127.0.0.1:9", flush_interval_ms=3600000)
+        assert signal.getsignal(signal.SIGTERM) is own
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        print("ok")
+    """)
+    assert result.stdout.strip() == "ok", result.stderr
+    result = run_python("""
+        import signal, tasalio
+        tasalio.init(key="tsl_sk_x", host="http://127.0.0.1:9", flush_interval_ms=3600000, handle_signals=False)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        print("ok")
+    """)
+    assert result.stdout.strip() == "ok", result.stderr
+
+
+def test_redacted_keys_take_patterns_and_secret_environment_values_are_redacted(monkeypatch: Any) -> None:
+    import re
+
+    monkeypatch.setenv("BILLING_API_KEY", "no-shape-at-all-1")
+    monkeypatch.setenv("WORKER_TOKEN_TTL", "86400000000000")
+    recorder = Recorder()
+    c = client(recorder, redacted_keys=["plan code", re.compile("nationalid", re.I)], redact_values=["Tr0ub4dor&3-corp"])
+    c.track("a", {"planCode": "p1", "customerNationalIdNumber": "x1", "plan_codes": "kept", "note": "no-shape-at-all-1 Tr0ub4dor&3-corp 86400000000000"})
+    assert c.flush()
+    assert recorder.items("/v1/batch")[0]["payload"] == {
+        "planCode": "[Filtered]", "customerNationalIdNumber": "[Filtered]", "plan_codes": "kept", "note": "[Filtered] [Filtered] 86400000000000"}
+
+
+def test_the_logging_hook_follows_log_level_and_names_the_logger_as_the_scope() -> None:
+    import logging
+
+    recorder = Recorder()
+    c = client(recorder, log_level="debug", disabled_integrations=["excepthook", "threading", "asyncio", "atexit"])
+    log = logging.getLogger("app.billing")
+    log.setLevel(logging.DEBUG)
+    logging.addLevelName(25, "NOTICE")
+    try:
+        log.debug("d")
+        log.log(25, "n")
+        log.critical("c")
+        c.logger.warn("w")
+    finally:
+        log.setLevel(logging.NOTSET)
+    assert c.flush()
+    scopes = next(r for r in recorder.requests if r["path"] == "/v1/logs")["body"]["resourceLogs"][0]["scopeLogs"]
+    found = {s["scope"]["name"]: [(r["body"]["stringValue"], r["severityText"], r["severityNumber"]) for r in s["logRecords"]] for s in scopes}
+    assert found == {"app.billing": [("d", "debug", 5), ("n", "notice", 10), ("c", "critical", 18)], "tasalio-python": [("w", "warn", 13)]}
+    c.close()

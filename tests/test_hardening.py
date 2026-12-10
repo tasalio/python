@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import decimal
 import gzip
+import http.client
 import http.server
 import json
 import logging
@@ -14,17 +15,19 @@ import sys
 import threading
 import time
 import types
+from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 from helpers import Recorder, attrs, client, use
+from spec_runner import load
 from test_core import run_python
 
 import tasalio
 from tasalio import _errors
-from tasalio._transport import HttpTransport, _proxy
+from tasalio._transport import HttpTransport, _proxy, decide
 
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this platform")
 
@@ -36,6 +39,7 @@ class Ingest:
         self.mode = "ok"
         self.items: list[Any] = []
         self.paths: list[str] = []
+        self.check_ins: list[str] = []
         self.stopped = threading.Event()
         ingest = self
 
@@ -49,6 +53,8 @@ class Ingest:
                 if self.headers.get("Content-Encoding") == "gzip":
                     raw = gzip.decompress(raw)
                 body = json.loads(raw) if raw else {}
+                if "status" in body:
+                    ingest.check_ins.append(body["status"])
                 mode = ingest.mode
                 if mode == "reset":
                     self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
@@ -60,6 +66,12 @@ class Ingest:
                     return
                 if mode == "slow" and ingest.stopped.wait(10):
                     return
+                if mode == "stall":
+                    self.wfile.write(b"HTTP/1.1 202 Accepted\r\nContent-Length: 100\r\n\r\n{")
+                    ingest.stopped.wait(10)
+                    return
+                if mode == "close-idle":
+                    self.close_connection = True
                 if mode == "drip":
                     for byte in b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}":
                         if ingest.stopped.wait(0.05):
@@ -123,6 +135,31 @@ def test_a_failing_ingest_never_slows_or_breaks_the_app(ingest: Ingest, mode: st
         assert len(ingest.items) == 400
 
 
+@pytest.mark.parametrize("case", [pytest.param(c, id=c["name"]) for c in load("responses") if "fault" in c])
+def test_a_fault_is_a_failure_within_the_one_deadline(ingest: Ingest, monkeypatch: Any, case: dict[str, Any]) -> None:
+    fault = case["fault"]
+    transport = HttpTransport(ingest.url, None, lambda *a: None)
+    send = lambda timeout: transport("POST", ingest.url + "/v1/batch", b"{}", {}, timeout)
+    if fault == "close-idle-sockets":
+        ingest.mode = "close-idle"
+        assert send(2)[0] == 202
+        time.sleep(0.05)
+        started = time.monotonic()
+        assert send(2)[0] == 202, "the request was not sent again on a new connection"
+        assert time.monotonic() - started < 0.5 and case["wait"] == 0
+        return
+    ingest.mode = {"hang": "slow", "headers-then-stall": "stall", "slow-accept": "ok"}.get(fault, fault)
+    if fault == "slow-accept":
+        connect = socket.create_connection
+        monkeypatch.setattr(socket, "create_connection", lambda *a, **k: (ingest.stopped.wait(case["ms"] / 1000), connect(*a, **k))[1])
+    started = time.monotonic()
+    with pytest.raises((OSError, http.client.HTTPException)):
+        send(0.3)
+    assert time.monotonic() - started < 0.6
+    decision = decide(0, None, {})
+    assert (decision.action, decision.wait, decision.network) == (case["action"], 0, False)
+
+
 @pytest.mark.parametrize("stall", ["drip", "dns"])
 def test_one_deadline_covers_the_whole_request(ingest: Ingest, monkeypatch: Any, stall: str) -> None:
     ingest.mode = "drip"
@@ -152,14 +189,15 @@ def test_compressing_counts_against_the_request_deadline(monkeypatch: Any) -> No
     c.close(100)
 
 
-def test_a_heartbeat_never_waits_on_the_ingest_and_each_ping_goes_once_in_order(ingest: Ingest) -> None:
+def test_a_heartbeat_never_waits_on_the_ingest_and_a_start_is_tried_again_before_its_finish_goes(ingest: Ingest) -> None:
     ingest.mode = "slow"
     c = tasalio.Client(key="tsl_sk_x", host=ingest.url, default_integrations=False, request_timeout_ms=500)
     started = time.monotonic()
     assert c.with_heartbeat("tok", lambda: 7) == 7
     assert time.monotonic() - started < 0.25, "the job waited for a ping"
-    assert not c.flush(3000)
-    assert [p for p in ingest.paths if "check-ins" in p] == ["/v1/check-ins/tok/start", "/v1/check-ins/tok"]
+    assert not c.flush(2000)
+    assert ingest.check_ins == ["start", "start"]
+    assert c._dispatcher.pending() == 2
     c.close(100)
 
 
@@ -170,7 +208,7 @@ def test_pings_made_right_before_the_process_ends_are_delivered(ingest: Ingest) 
         with tasalio.monitor("tok"):
             pass
     """, TASALIO_KEY="tsl_sk_x", TASALIO_HOST=ingest.url)
-    assert [p for p in ingest.paths if "check-ins" in p] == ["/v1/check-ins/tok/start", "/v1/check-ins/tok"], result.stderr
+    assert ingest.check_ins == ["start", "ok"], result.stderr
 
 
 def test_the_ingest_recovering_delivers_what_was_held(ingest: Ingest) -> None:
@@ -192,8 +230,8 @@ def test_a_lone_surrogate_costs_nothing_else() -> None:
     c.track("fine")
     c.track("odd\udfff")
     assert c.flush()
-    assert [e["name"] for e in recorder.items("/v1/batch")] == ["fine", "odd?"]
-    assert recorder.items("/v1/batch")[0]["payload"] == {"bad": "?"}
+    assert [e["name"] for e in recorder.items("/v1/batch")] == ["fine", "odd\ufffd"]
+    assert recorder.items("/v1/batch")[0]["payload"] == {"bad": "\ufffd"}
 
 
 def test_normalising_never_runs_app_code() -> None:
@@ -235,7 +273,7 @@ def test_reentrant_enqueue_from_a_finalizer_does_not_deadlock() -> None:
     recorder = Recorder()
     c = client(recorder)
 
-    class Logs(list):  # type: ignore[type-arg]
+    class Logs(deque):  # type: ignore[type-arg]
         def append(self, item: Any) -> None:
             super().append(item)
             if len(self) == 1:
@@ -572,15 +610,15 @@ def test_public_api() -> None:
     import inspect
 
     assert sorted(tasalio.__all__) == sorted([
-        "SPEC", "VERSION", "Client", "LoggingHandler", "Scope", "Span", "add_breadcrumb", "capture_exception", "capture_message",
+        "SPEC", "VERSION", "Client", "Heartbeat", "LoggingHandler", "Scope", "Span", "add_breadcrumb", "capture_exception", "capture_message",
         "check_in", "close", "enter_scope", "flush", "get_client", "get_current_scope", "identify", "init", "logger", "monitor",
         "register", "reset", "scope_from_request", "serverless", "set_context", "set_tag", "set_tags", "set_traits", "set_user",
-        "shutdown", "start_span", "track", "unregister", "unset_traits", "with_heartbeat", "with_scope",
+        "shutdown", "start_heartbeat", "start_span", "track", "unregister", "unset_traits", "with_heartbeat", "with_scope",
     ])
     public = sorted(n for n in vars(tasalio.Client) if not n.startswith("_"))
     assert public == ["add_breadcrumb", "capture_exception", "capture_message", "check_in", "close", "enter_scope", "flush",
                       "get_current_scope", "identify", "register", "reset", "scope_from_request", "set_context", "set_tag",
-                      "set_tags", "set_traits", "set_user", "shutdown", "start_span", "track", "unregister", "unset_traits",
+                      "set_tags", "set_traits", "set_user", "shutdown", "start_heartbeat", "start_span", "track", "unregister", "unset_traits",
                       "with_heartbeat", "with_scope"]
     assert str(inspect.signature(tasalio.init)) == "(options: 'object' = None, **kwargs: 'Any') -> 'Client'"
     assert str(inspect.signature(tasalio.flush)) == "(timeout_ms: 'object' = None) -> 'bool'"

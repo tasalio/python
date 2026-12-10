@@ -8,7 +8,9 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
-from ._normalize import FILTERED, is_sensitive, label, truncate, valid_id
+from ._errors import describe
+from ._normalize import label, valid_id
+from ._redact import FILTERED, SLACK, truncate
 
 if TYPE_CHECKING:
     from ._client import Client
@@ -122,11 +124,12 @@ class Scope:
         if len(self.tags) >= 32 and key not in self.tags:
             self._say("warn", "tags", "an error carries at most 32 tags; this one was not set")
             return
-        if is_sensitive(key, self._client._norm.redacted):
+        scrub = self._client._scrub
+        if scrub.key(key):
             text = FILTERED
         else:
-            text = str(value) if isinstance(value, (str, int, float, bool)) else self._client._dumps_value(value)
-        self.tags[truncate(key, 32)] = truncate(text, 200)
+            text = scrub.text(str(value) if isinstance(value, (str, int, float, bool)) else self._client._dumps_value(value), 200)
+        self.tags[truncate(key, 32)] = text
 
     @guarded()
     def set_tags(self, tags: object) -> None:
@@ -169,13 +172,12 @@ class Scope:
         if not isinstance(crumb, Mapping):
             self._say("warn", "breadcrumb", "add_breadcrumb needs a mapping such as {'message': ..., 'category': ...}")
             return
-        norm = self._client._norm
         item: dict[str, Any] = {"timestamp": iso_now()}
         for key in ("type", "category", "message", "level"):
             if isinstance(crumb.get(key), str):
-                item[key] = truncate(crumb[key], 1024)
+                item[key] = truncate(crumb[key], 1024 + SLACK)
         if crumb.get("data") is not None:
-            item["data"] = norm.props(crumb["data"])
+            item["data"] = self._client._raw.props(crumb["data"])
         hook = self._client.options.before_breadcrumb
         if hook is not None:
             try:
@@ -186,7 +188,7 @@ class Scope:
             if not isinstance(result, dict):
                 return
             item = result
-        self.breadcrumbs.append(item)
+        self.breadcrumbs.append(self._client._redact_crumb(item))
 
 
 class TraceState:
@@ -212,6 +214,7 @@ class Span:
         self.scope = scope
         self.attributes: dict[str, Any] = dict(attributes or {})
         self.start_ns = time.time_ns()
+        self._started = time.monotonic_ns()
         self.end_ns: int | None = None
         self.error: str | None = None
 
@@ -229,12 +232,13 @@ class Span:
 
     @guarded()
     def set_error(self, message: object = "") -> None:
-        self.error = truncate(str(message), 1024)
+        text = message if isinstance(message, str) else describe(message) if isinstance(message, BaseException) else label(message)
+        self.error = truncate(text, 1024 + SLACK)
 
     @guarded()
     def end(self) -> None:
         if self.end_ns is None:
-            self.end_ns = time.time_ns()
+            self.end_ns = self.start_ns + time.monotonic_ns() - self._started
             self._client._end_span(self)
 
     def traceparent(self) -> str:

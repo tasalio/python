@@ -13,7 +13,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from ._client import SPEC, Client, Logger
+from ._client import SPEC, Client, Heartbeat, Logger
 from ._logs import LoggingHandler
 from ._scope import Scope, Span
 from ._transport import VERSION
@@ -23,6 +23,7 @@ __all__ = [
     "SPEC",
     "VERSION",
     "Client",
+    "Heartbeat",
     "LoggingHandler",
     "Scope",
     "Span",
@@ -49,6 +50,7 @@ __all__ = [
     "set_traits",
     "set_user",
     "shutdown",
+    "start_heartbeat",
     "start_span",
     "track",
     "unregister",
@@ -200,15 +202,20 @@ def start_span(name: str, fn: Callable[[], Any] | None = None, attributes: dict[
     return fn() if callable(fn) else None
 
 
-def check_in(token: object, status: object = "ok", run_id: object = None, body: object = None) -> None:
+def check_in(handle: object, status: object = "ok", options: object = None, body: object = None, **extra: Any) -> None:
     c = _current()
     if c:
-        c.check_in(token, status, run_id, body)
+        c.check_in(handle, status, options, body, **extra)
 
 
-def with_heartbeat(token: str, fn: Callable[[], Any]) -> Any:
+def with_heartbeat(handle: str, fn: Callable[[], Any], options: object = None) -> Any:
     c = _current()
-    return c.with_heartbeat(token, fn) if c else fn() if callable(fn) else None
+    return c.with_heartbeat(handle, fn, options) if c else fn() if callable(fn) else None
+
+
+def start_heartbeat(handle: str, options: object = None) -> Heartbeat:
+    c = _current()
+    return c.start_heartbeat(handle, options) if c else Heartbeat(handle, 60.0)
 
 
 def flush(timeout_ms: object = None) -> bool:
@@ -223,49 +230,43 @@ shutdown = close
 
 
 class monitor:  # noqa: N801
-    """Heartbeat around a function or a block: @tasalio.monitor("token") or with tasalio.monitor("token")."""
+    """Heartbeat around a function or a block: @tasalio.monitor("nightly-sync", schedule="0 3 * * *") or with tasalio.monitor("nightly-sync").
 
-    def __init__(self, token: str) -> None:
-        self.token = token
-        self._run: Any = None
+    Keyword arguments are the monitor config, which creates or updates the heartbeat: name, schedule or
+    interval_seconds, timezone and grace.
+    """
+
+    def __init__(self, handle: str, **config: Any) -> None:
+        self.handle = handle
+        self.options = {"monitor": config} if config else None
+        self._runs: list[Any] = []
 
     def __call__(self, fn: F) -> F:
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def run_async(*args: Any, **kwargs: Any) -> Any:
-                return await _heartbeat_async(self.token, fn, args, kwargs)
+                async def call() -> Any:
+                    return await fn(*args, **kwargs)
+
+                return await with_heartbeat(self.handle, call, self.options)
 
             return run_async  # type: ignore[return-value]
 
         @functools.wraps(fn)
         def run(*args: Any, **kwargs: Any) -> Any:
-            return with_heartbeat(self.token, lambda: fn(*args, **kwargs))
+            return with_heartbeat(self.handle, lambda: fn(*args, **kwargs), self.options)
 
         return run  # type: ignore[return-value]
 
     def __enter__(self) -> monitor:
-        import uuid
-
-        self._run = uuid.uuid4().hex
-        check_in(self.token, "start", self._run)
+        c = _current()
+        self._runs.append((c, c._run_start(self.handle, self.options)) if c else None)
         return self
 
     def __exit__(self, kind: object, error: BaseException | None, tb: object) -> None:
-        from ._client import _outcome
-        from ._errors import describe
-
-        if error is None:
-            check_in(self.token, "ok", self._run)
-        else:
-            check_in(self.token, *_outcome(error), self._run, describe(error))
-
-
-async def _heartbeat_async(token: str, fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-    async def call() -> Any:
-        return await fn(*args, **kwargs)
-
-    c = _current()
-    return await (c.with_heartbeat(token, call) if c else call())
+        started = self._runs.pop() if self._runs else None
+        if started:
+            started[0]._run_end(started[1], error)
 
 
 def serverless(handler: F) -> F:

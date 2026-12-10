@@ -15,7 +15,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,8 +28,11 @@ Say = Callable[[str, str, str], None]
 
 MAX_REQUEST_BYTES = 5 * 1024 * 1024 - 64 * 1024
 MONTHLY_HOLD = 6 * 3600.0
+MAX_HOLD = 3600.0
+NETWORK_HOLD = 300.0
 MAX_ATTEMPTS = 10
 MAX_PINGS = 100
+PING_ATTEMPTS = 3
 PENDING, ACCEPTED, FAILED = 0, 1, 2
 
 # Set while the SDK itself is sending, so the outgoing-request instrumentation leaves it alone.
@@ -52,13 +55,29 @@ STREAMS = (ERRORS, EVENTS, LOGS, SPANS)
 
 
 class Entry:
-    __slots__ = ("attempts", "category", "json", "state")
+    __slots__ = ("attempts", "category", "json", "scope", "state")
 
-    def __init__(self, json_text: str, category: str) -> None:
+    def __init__(self, json_text: str, category: str, scope: str | None = None) -> None:
         self.json = json_text
         self.category = category
+        self.scope = scope
         self.attempts = 0
         self.state = PENDING
+
+
+class Ping:
+    """One heartbeat check-in waiting to be sent: by handle to /v1/check-ins, or a token's ping on its own route."""
+
+    __slots__ = ("attempts", "body", "headers", "not_before", "status", "target", "url")
+
+    def __init__(self, target: str, status: str, url: str, body: bytes, headers: dict[str, str]) -> None:
+        self.target = target
+        self.status = status
+        self.url = url
+        self.body = body
+        self.headers = headers
+        self.attempts = 0
+        self.not_before = 0.0
 
 
 @dataclass
@@ -68,15 +87,19 @@ class Decision:
     code: str = ""
     categories: list[str] = field(default_factory=list)
     billing: bool = False
+    network: bool = False
 
 
 def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = False, now: float | None = None) -> Decision:
     """responses.json as a function: what to do with one answer from ingest."""
     if status == 0:
         return Decision("retry", code="network")
+    if "text/html" in (_header(headers, "content-type") or "").lower():
+        # Ingest never answers HTML: this is a captive portal or a proxy, whatever status it chose.
+        return Decision("retry", NETWORK_HOLD, "html", network=True)
     payload = body if isinstance(body, dict) else {}
     code = str(payload.get("error") or payload.get("message") or "") or f"http_{status}"
-    retry_after = parse_retry_after(_header(headers, "retry-after"), now)
+    retry_after = min(parse_retry_after(_header(headers, "retry-after"), now), MAX_HOLD)
     if 200 <= status < 300:
         return Decision("drop", code="ok")
     if 300 <= status < 400:
@@ -84,19 +107,18 @@ def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = Fals
     if status == 400:
         return Decision("degrade" if "gzip" in code.lower() else "drop", code=code)
     if status in (401, 403):
-        return Decision("shutdown", code=code)
+        # Only ingest's own refusal stops sending: a proxy's 403 says nothing about the key.
+        return Decision("shutdown", code=code) if payload.get("error") else Decision("retry", NETWORK_HOLD, code, network=True)
     if status == 413:
         return Decision("split", code=code)
     if status == 429:
         billing = code in ("monthly_cap_exceeded", "monthly_error_cap_exceeded")
         seconds, named = parse_categories(_header(headers, "x-ratelimit-categories"))
-        wait = seconds if seconds > 0 else retry_after
+        wait = seconds if seconds > 0 else parse_retry_after(_header(headers, "retry-after"), now)
         if billing:
             wait = min(wait, MONTHLY_HOLD) if wait > 0 else MONTHLY_HOLD
-        return Decision("hold", wait, code, named, billing)
-    if otlp and status not in (502, 503, 504) and status < 500:
-        return Decision("drop", code=code)
-    if 400 <= status < 500:
+        return Decision("hold", wait if billing else min(wait, MAX_HOLD), code, named, billing)
+    if 400 <= status < 500 and (otlp or status != 408):
         return Decision("drop", code=code)
     return Decision("retry", retry_after if retry_after > 0 else (10.0 if status == 503 else 0.0), code)
 
@@ -282,67 +304,103 @@ class Dispatcher:
     """Queues per endpoint and the one send loop. Every send goes through drain(), one at a time."""
 
     def __init__(self, host: str, key: str, transport: Transport, say: Say, max_queue: int, flush_at: int,
-                 request_timeout: float, context: dict[str, Any], resource: dict[str, Any], wake: Callable[[], None]) -> None:
+                 request_timeout: float, context: dict[str, Any], resource: dict[str, Any], wake: Callable[[], None],
+                 max_bytes: int = 16 * 1024 * 1024, max_batch: int = 1000) -> None:
         self.host = host.rstrip("/")
         self.key = key
         self.transport = transport
         self.say = say
         self.max_queue = max_queue
+        self.max_bytes = max_bytes
+        self.max_batch = max_batch
         self.flush_at = flush_at
         self.request_timeout = request_timeout
         self.context = json.dumps(context, separators=(",", ":"))
-        self.resource = json.dumps({"attributes": otlp_attributes(resource)}, separators=(",", ":"))
+        self._resource = resource
         self.wake = wake
         self.gzip = True
         self.stopped = False
         self.off: set[Stream] = set()
+        self.dead: set[str] = set()
+        self.refused: set[str] = set()
+        # The heartbeat schedule's clock and its waits, which a test moves by hand.
+        self.now = time.monotonic
+        self.sleep = time.sleep
+        self.overhead: dict[str, float] = {}
+        self.next_overhead = 0.0
         self.reset()
 
     def reset(self) -> None:
         # Re-entrant: a garbage-collector finalizer that logs while this thread holds the lock must not deadlock it.
         self.lock = threading.RLock()
         self.send_lock = threading.Lock()
-        self.queues: dict[Stream, list[Entry]] = {s: [] for s in STREAMS}
-        self.pings: list[tuple[str, str, bytes]] = []
+        self.queues: dict[Stream, deque[Entry]] = {s: deque() for s in STREAMS}
+        self.bytes = 0
+        self.pings: deque[Ping] = deque()
         self.reports: Counter[tuple[str, str]] = Counter()
         self.until: dict[str, float] = {}
         self.strikes: dict[str, int] = {}
         self.retrying: set[Stream] = set()
+        self.backoff: set[str] = set()
+        self.batch: dict[Stream, int] = {}
+        self.resource = json.dumps({"attributes": otlp_attributes({**self._resource, "process.pid": os.getpid()})}, separators=(",", ":"))
 
     def count(self, reason: str, category: str, n: int = 1) -> None:
         self.reports[(reason, category)] += n
 
+    def measure(self, name: str, value: float) -> None:
+        self.overhead[name] = self.overhead.get(name, 0) + value
+
     def pending(self) -> int:
         return sum(len(q) for q in self.queues.values()) + len(self.pings)
 
-    def ping(self, signal: str, url: str, body: bytes) -> bool:
+    def ping(self, ping: Ping) -> bool:
+        """Queue a check-in. False when 100 already wait: the newest goes, since an older one may be a start whose finish is sent."""
         with self.lock:
+            if ping.target in self.dead:
+                return True
             if len(self.pings) >= MAX_PINGS:
                 return False
-            self.pings.append((signal, url, body))
+            self.pings.append(ping)
         self.wake()
         return True
+
+    def ping_due(self) -> float:
+        """Seconds until the next waiting check-in may be tried."""
+        with self.lock:
+            return max(0.0, self.pings[0].not_before - self.now()) if self.pings and not self.stopped else float("inf")
 
     def enqueue(self, stream: Stream, entry: Entry) -> bool:
         with self.lock:
             if self.stopped or stream in self.off:
                 return False
-            queue = self.queues[stream]
+            queues = self.queues
+            queue = queues[stream]
             queue.append(entry)
-            if stream in (ERRORS, EVENTS):
-                events, errors = self.queues[EVENTS], self.queues[ERRORS]
+            # ponytail: characters stand in for UTF-8 bytes, exact for ASCII; encode here if non-ASCII payloads must be bounded exactly.
+            self.bytes += len(entry.json)
+            if stream.otlp:
+                if len(queue) > self.max_queue:
+                    self._overflow(queue)
+            else:
+                events, errors = queues[EVENTS], queues[ERRORS]
                 while len(events) + len(errors) > self.max_queue:
-                    self._overflow(events if events else errors)
-            elif len(queue) > self.max_queue:
-                self._overflow(queue)
+                    self._overflow(events or errors)
+            while self.bytes > self.max_bytes:
+                # Spans go first, then logs, then events; an error only when nothing else is left.
+                self._overflow(queues[SPANS] or queues[LOGS] or queues[EVENTS] or queues[ERRORS])
+            waiting = len(queues[EVENTS]) + len(queues[ERRORS]) + len(queues[LOGS]) + len(queues[SPANS])
+            if waiting > self.overhead.get("queue_high_water", 0):
+                self.overhead["queue_high_water"] = waiting
             full = len(queue) >= self.flush_at
         if full:
             self.wake()
-        return True
+        return entry.state != FAILED
 
-    def _overflow(self, queue: list[Entry]) -> None:
-        victim = queue.pop(0)
+    def _overflow(self, queue: deque[Entry]) -> None:
+        victim = queue.popleft()
         victim.state = FAILED
+        self.bytes -= len(victim.json)
         self.count("queue_overflow", victim.category)
 
     def abandon(self, reason: str) -> None:
@@ -352,24 +410,33 @@ class Dispatcher:
                     entry.state = FAILED
                     self.count(reason, entry.category)
                 queue.clear()
+            self.bytes = 0
             self.pings.clear()
 
     def held(self, stream: Stream) -> bool:
         now = time.monotonic()
         return any(self.until.get(c, 0.0) > now for c in stream.categories)
 
-    def drain(self, deadline: float) -> bool:
-        """Send what is queued now. True when every one of those records was accepted."""
+    def drain(self, deadline: float, asked: bool = False) -> bool:
+        """Send what is queued now. True when every one of those records was accepted.
+
+        A flush the app asked for tries again at once what only the local backoff holds; a wait the server set stays.
+        """
         if not self.send_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             return False
         try:
-            pinged = self._drain_pings(deadline)
+            if asked:
+                for category in self.backoff:
+                    self.until.pop(category, None)
+                self.backoff.clear()
             if self.stopped:
                 return False
             with self.lock:
                 owed = {id(e): e for q in self.queues.values() for e in q}
-            reported = False
-            for stream in STREAMS:
+            # Errors first, so a crash is reported before anything else spends the budget; check-ins before the bulk.
+            reported = self._drain_stream(ERRORS, owed, deadline)
+            pinged = self._drain_pings(deadline)
+            for stream in (EVENTS, LOGS, SPANS):
                 reported |= self._drain_stream(stream, owed, deadline)
             if self.reports and not reported and not self.stopped and not self.held(EVENTS):
                 self._send_report(deadline)
@@ -378,26 +445,57 @@ class Dispatcher:
             self.send_lock.release()
 
     def _drain_pings(self, deadline: float) -> bool:
-        """Heartbeat pings go in the order they were made, each once: a retried start could land after its finish."""
+        """Check-ins go in the order they were made, and one is tried up to three times before the next: a start never lands after its finish."""
         ok = True
-        while time.monotonic() < deadline:
+        while True:
             with self.lock:
+                while self.pings and self.pings[0].target in self.dead:
+                    self.pings.popleft()
                 if not self.pings:
                     return ok
-                signal, url, body = self.pings.pop(0)
-            token = sending.set(True)
-            try:
-                headers = {"Content-Type": "text/plain", "User-Agent": USER_AGENT}
-                status = int(self.transport("POST", url, body, headers, max(0.05, min(self.request_timeout, deadline - time.monotonic())))[0])
-            except Exception as error:
-                status = 0
-                self.say("debug", "check_in:network", f"heartbeat ping failed: {error!r}")
-            finally:
-                sending.reset(token)
-            if not 200 <= status < 300:
-                ok = False
-                self.say("warn", f"check_in:{status}", f"a heartbeat ping ({signal or 'ok'}) was not accepted (status {status})")
-        return not self.pings and ok
+                ping = self.pings[0]
+            wait = ping.not_before - self.now()
+            left = deadline - time.monotonic()
+            if left <= 0 or wait >= left:
+                return False
+            if wait > 0:
+                self.sleep(wait)
+            status, answer = self._send_ping(ping, min(self.request_timeout, left))
+            ping.attempts += 1
+            if (status in (0, 408) or status >= 500) and ping.attempts < PING_ATTEMPTS:
+                ping.not_before = self.now() + ping.attempts
+                continue
+            with self.lock:
+                if self.pings and self.pings[0] is ping:
+                    self.pings.popleft()
+            if 200 <= status < 300:
+                refused = answer.get("config_refused") if isinstance(answer, dict) else None
+                if refused and ping.target not in self.refused:
+                    self.refused.add(ping.target)
+                    self.say("warn", f"check_in:config:{ping.target}", f"the check-in counted, but ingest refused the monitor config: {str(refused)[:300]}")
+                continue
+            ok = False
+            code = str(answer.get("error") or "") if isinstance(answer, dict) else ""
+            if status == 404:
+                with self.lock:
+                    self.dead.add(ping.target)
+                self.say("error", f"check_in:404:{len(self.dead)}",
+                         "no heartbeat has this handle or token, so it is not checked in again. Pass monitor= to create it from code")
+            elif status in (400, 403):
+                self.say("error", f"check_in:{status}:{code}", f"ingest refused a check-in ({status} {code}); it is not sent again")
+            else:
+                self.say("warn", f"check_in:{status}", f"a check-in ({ping.status}) was not accepted (status {status}) and is dropped")
+
+    def _send_ping(self, ping: Ping, timeout: float) -> tuple[int, Any]:
+        token = sending.set(True)
+        try:
+            status, _, raw = self.transport("POST", ping.url, ping.body, ping.headers, max(0.05, timeout))
+            return int(status), _json(raw or b"")
+        except Exception as error:
+            self.say("debug", "check_in:network", f"a check-in failed: {error!r}")
+            return 0, None
+        finally:
+            sending.reset(token)
 
     def _drain_stream(self, stream: Stream, owed: dict[int, Entry], deadline: float) -> bool:
         limit = stream.max_items
@@ -409,7 +507,7 @@ class Dispatcher:
                     time.sleep(max(0.0, wait))
                     continue
                 break
-            chunk = self._take(stream, owed, limit)
+            chunk = self._take(stream, owed, min(limit, self.batch.get(stream, self.max_batch)))
             if not chunk:
                 break
             reported |= not stream.otlp
@@ -426,23 +524,24 @@ class Dispatcher:
         return reported
 
     def _take(self, stream: Stream, owed: dict[int, Entry], limit: int) -> list[Entry]:
+        # What a drain owes is always the front of the queue: new records join at the back.
         with self.lock:
             queue = self.queues[stream]
             chunk: list[Entry] = []
             size = 0
-            for entry in queue:
-                if len(chunk) >= limit or (chunk and size + len(entry.json) > MAX_REQUEST_BYTES):
+            while queue and len(chunk) < limit:
+                entry = queue[0]
+                if id(entry) not in owed or (chunk and size + len(entry.json) > MAX_REQUEST_BYTES):
                     break
-                if id(entry) in owed:
-                    chunk.append(entry)
-                    size += len(entry.json)
-            taken = {id(e) for e in chunk}
-            queue[:] = [e for e in queue if id(e) not in taken]
+                chunk.append(queue.popleft())
+                size += len(entry.json)
+            self.bytes -= size
             return chunk
 
     def _put_back(self, stream: Stream, chunk: list[Entry]) -> None:
         with self.lock:
-            self.queues[stream][0:0] = chunk
+            self.queues[stream].extendleft(reversed(chunk))
+            self.bytes += sum(len(e.json) for e in chunk)
 
     def _finish(self, chunk: list[Entry], state: int, reason: str | None = None) -> None:
         for entry in chunk:
@@ -463,7 +562,18 @@ class Dispatcher:
                 self.gzip = use_gzip = False
                 continue
             self.retrying.discard(stream)
+            self.backoff.difference_update(stream.categories)
+            if decision.network:
+                # Not ingest's answer: nothing was stored, and none of the retry budget is spent on a portal or a proxy.
+                until = time.monotonic() + decision.wait
+                for category in stream.categories:
+                    self.until[category] = max(self.until.get(category, 0.0), until)
+                self.say("warn", "not_ingest", f"{stream.path} was answered by something that is not ingest ({status} {decision.code}), "
+                         "a captive portal or a proxy; what is queued is kept and tried again in five minutes")
+                self._put_back(stream, chunk)
+                return "hold"
             if action == "drop" and decision.code == "ok":
+                self.batch.pop(stream, None)
                 self._succeeded(stream)
                 self._commit(taken)
                 rejected = self._diagnose(stream, chunk, answer)
@@ -510,6 +620,9 @@ class Dispatcher:
                     self.say("debug", f"hold:{stream.path}", f"rate limited on {stream.path} ({decision.code}); holding {', '.join(held)}")
                 self._put_back(stream, chunk)
                 return "hold"
+            if status == 0:
+                # A timeout or a reset: a batch half the size has a better chance on a slow link.
+                self.batch[stream] = max(1, len(chunk) // 2)
             attempts = 0
             for entry in chunk:
                 entry.attempts += 1
@@ -519,8 +632,11 @@ class Dispatcher:
                 self._finish(chunk, FAILED, "send_error")
                 self._succeeded(stream)
                 return "done"
-            self._hold(list(stream.categories), max(decision.wait, self._schedule(stream.categories[0])))
+            # A proxy's 408 waits like ingest's 503, which asks for ten seconds.
+            self._hold(list(stream.categories), max(decision.wait, self._schedule(stream.categories[0]), 10.0 if status == 408 else 0.0))
             self.retrying.add(stream)
+            if decision.wait <= 0:
+                self.backoff.update(stream.categories)
             self.say("debug", f"retry:{stream.path}", f"{stream.path} failed ({decision.code}); retrying later")
             self._put_back(stream, chunk)
             return "retry"
@@ -562,8 +678,12 @@ class Dispatcher:
     def _build(self, stream: Stream, chunk: list[Entry]) -> tuple[bytes, Counter[tuple[str, str]]]:
         items = [e.json for e in chunk if e.category != "identify"]
         if stream is LOGS:
-            text = f'{{"resourceLogs":[{{"resource":{self.resource},"scopeLogs":[{{"scope":{SCOPE},"logRecords":[{",".join(items)}]}}]}}]}}'
-            return text.encode("utf-8", "replace"), Counter()
+            scopes: dict[str | None, list[str]] = {}
+            for entry in chunk:
+                scopes.setdefault(entry.scope, []).append(entry.json)
+            groups = ",".join(f'{{"scope":{json.dumps({"name": name}) if name else SCOPE},"logRecords":[{",".join(records)}]}}'
+                              for name, records in scopes.items())
+            return f'{{"resourceLogs":[{{"resource":{self.resource},"scopeLogs":[{groups}]}}]}}'.encode("utf-8", "replace"), Counter()
         if stream is SPANS:
             text = f'{{"resourceSpans":[{{"resource":{self.resource},"scopeSpans":[{{"scope":{SCOPE},"spans":[{",".join(items)}]}}]}}]}}'
             return text.encode("utf-8", "replace"), Counter()
@@ -572,10 +692,18 @@ class Dispatcher:
         if identify:
             parts.append(f'"identify":[{",".join(identify)}]')
         parts.append(f'"context":{self.context}')
+        at = time.time()
+        parts.append(f'"sent_at":"{time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at))}.{int(at * 1000) % 1000:03d}Z"')
         taken = Counter(self.reports)
-        if taken:
-            discarded = [{"reason": r, "category": c, "quantity": n} for (r, c), n in taken.items()]
-            parts.append('"client_report":' + json.dumps({"discarded": discarded}, separators=(",", ":")))
+        now = time.monotonic()
+        if taken or now >= self.next_overhead:
+            # What the SDK cost its host since the last report, at most once a minute.
+            self.next_overhead = now + 60
+            report: dict[str, Any] = {"overhead": {k: round(v, 3) for k, v in self.overhead.items()}}
+            self.overhead = {}
+            if taken:
+                report["discarded"] = [{"reason": r, "category": c, "quantity": n} for (r, c), n in taken.items()]
+            parts.append('"client_report":' + json.dumps(report, separators=(",", ":")))
         return ("{" + ",".join(parts) + "}").encode("utf-8", "replace"), taken
 
     def _commit(self, taken: Counter[tuple[str, str]]) -> None:
@@ -592,9 +720,12 @@ class Dispatcher:
     def _send(self, path: str, body: bytes, use_gzip: bool, deadline: float) -> tuple[int, Mapping[str, str], bytes]:
         limit = min(time.monotonic() + self.request_timeout, deadline)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}", "User-Agent": USER_AGENT}
+        self.measure("requests", 1)
+        self.measure("bytes_raw", len(body))
         if use_gzip and len(body) > 1024:
             body = gzip.compress(body, 6)
             headers["Content-Encoding"] = "gzip"
+        self.measure("bytes_sent", len(body))
         timeout = max(0.05, limit - time.monotonic())
         token = sending.set(True)
         try:

@@ -135,7 +135,10 @@ def _logged_out(sender: Any, request: Any = None, user: Any = None, **extra: Any
         pass
 
 
-_LITERALS = re.compile(r"'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b")
+MAX_SQL_BYTES = 16384
+# Every literal a statement can carry: quoted strings with either escape, dollar-quoted bodies, hex and numbers.
+# A string the cut left open is masked to the end.
+_LITERALS = re.compile(r"'(?:''|\\.|[^'\\])*(?:'|$)|\$(\w*)\$.*?(?:\$\1\$|$)|\b0[xX][0-9a-fA-F]+\b|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b", re.S)
 
 
 def _query(execute: Any, sql: Any, params: Any, many: bool, context: dict[str, Any]) -> Any:
@@ -145,7 +148,7 @@ def _query(execute: Any, sql: Any, params: Any, many: bool, context: dict[str, A
     parent = client._span_var.get() if client is not None and client._active else None
     if client is None or parent is None or not parent.recording:
         return execute(sql, params, many, context)
-    text = str(sql)
+    text = (sql if isinstance(sql, str) else str(sql))[:MAX_SQL_BYTES]
     operation = text.split(None, 1)[0].upper() if text.strip() else "QUERY"
     span = client._new_span(operation, CLIENT, client._scope(), parent, {
         "db.system.name": getattr(context.get("connection"), "vendor", "other_sql"),

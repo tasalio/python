@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.4.0",
+  "spec": "1.5.0",
   "lib": "tasalio-python",
   "runtimes": [
     "server"
@@ -23,7 +23,7 @@
     "an empty stack yields no frames rather than a fabricated one": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
     "a header line alone is not a frame": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
     "Node with async frames, a file URL and the async separator": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
-    "a webpack (error: \u2026) wrapper is unwrapped": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "a webpack (error: …) wrapper is unwrapped": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
     "a recursion is collapsed to one copy of its cycle": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
     "globals that cannot be patched": "Python cannot freeze the stdlib classes the SDK patches; a patch that fails is covered by tests/test_core.py"
   }

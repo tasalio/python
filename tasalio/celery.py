@@ -94,7 +94,7 @@ def _failure(sender: Any = None, task_id: str | None = None, exception: BaseExce
         if not isinstance(exception, tuple(getattr(sender, "throws", None) or ())):
             unit.client._capture(exception, None, {"mechanism": "job", "handled": False})
         if heartbeat:
-            unit.client.check_in(heartbeat, "fail", task_id, describe(exception))
+            unit.client.check_in(heartbeat, "fail", task_id, f"{type(exception).__qualname__}: {describe(exception)}")
     except Exception:
         pass
 

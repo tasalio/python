@@ -8,7 +8,12 @@ import http.client
 import io
 import json
 import logging
+import os
 import re
+import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import types
@@ -25,6 +30,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = json.loads((ROOT / "tasalio-spec.json").read_text(encoding="utf-8"))
 FIXTURES = ROOT / "spec" / "fixtures"
 NO_METHOD = object()
+SECRET = "paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+ENDING = ("signal", "crash")
 
 
 def load(name: str) -> list[dict[str, Any]]:
@@ -36,12 +43,14 @@ class Script:
     """The scripted ingest: plays `respond` in order, records every request."""
 
     def __init__(self, respond: list[dict[str, Any]] | None = None, config: Any = None, config_status: int | None = None,
-                 hang: bool = False, throws: bool = False) -> None:
+                 hang: bool = False, throws: bool = False, sink: str | None = None) -> None:
         self.respond = list(respond or [])
         self.config = config
         self.config_status = config_status
         self.hang = hang
         self.throws = throws
+        self.chatty = False
+        self.sink = sink
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
 
@@ -51,6 +60,8 @@ class Script:
         if self.hang:
             time.sleep(timeout)
             raise TimeoutError("unreachable")
+        if self.chatty:
+            logging.getLogger("http.chatty").debug("%s %s", method, url)
         parts = urllib.parse.urlsplit(url)
         path = parts.path.rstrip("/")
         if path == "/v1/config":
@@ -64,16 +75,23 @@ class Script:
         except ValueError:
             parsed = text
         with self.lock:
-            self.requests.append({"path": path, "query": dict(urllib.parse.parse_qsl(parts.query)), "headers": dict(headers), "body": parsed})
+            request = {"path": path, "query": dict(urllib.parse.parse_qsl(parts.query)), "headers": dict(headers), "body": parsed,
+                       "raw": body.decode("latin-1")}
+            self.requests.append(request)
+            if self.sink:
+                with open(self.sink, "a", encoding="utf-8") as out:
+                    out.write(json.dumps(request) + "\n")
             index = next((i for i, r in enumerate(self.respond) if not r.get("endpoint") or r["endpoint"] == path), None)
             response = self.respond.pop(index) if index is not None else None
         if response is None:
-            if path.startswith("/v1/check-ins/"):
+            if path.startswith("/v1/check-ins"):
                 return 200, {}, b'{"ok":true}'
             if path in ("/v1/logs", "/v1/traces"):
                 return 200, {}, b"{}"
             items = (parsed or {}).get("batch") or (parsed or {}).get("errors") or [] if isinstance(parsed, dict) else []
             return 202, {}, json.dumps({"received": len(items), "rejected": 0, "errors": []}).encode()
+        # Long enough to prove the caller did not wait for it, short enough to keep the suite quick.
+        time.sleep(min(response.get("delayMs", 0), 300) / 1000)
         rendered = {k: _render_header(v) for k, v in (response.get("headers") or {}).items()}
         payload = response.get("body")
         return int(response["status"]), rendered, json.dumps(payload).encode() if payload is not None else b""
@@ -124,6 +142,12 @@ def hostile(kind: str) -> Any:
         return "x" * 5_000_000
     if kind == "bad_text":
         return "bad \ud800 text"
+    if kind == "side_effect":
+        return SideEffect()
+    if kind == "huge_sql":
+        return "SELECT * FROM t WHERE note = '" + "x" * 1_000_000 + "' AND id = 7"
+    if kind == "huge_stack":
+        return huge_stack()
     if kind == "null":
         return None
     if kind == "integer":
@@ -133,6 +157,29 @@ def hostile(kind: str) -> Any:
     if kind == "list_of_null":
         return [None]
     raise ValueError(kind)
+
+
+class SideEffect:
+    """Every way Python runs an object's own code when it is printed, read or converted."""
+
+    calls = 0
+
+    def _run(self, *args: Any) -> Any:
+        SideEffect.calls += 1
+        raise RuntimeError("the SDK ran app code")
+
+    __repr__ = __str__ = __format__ = __getattr__ = __iter__ = __len__ = __bool__ = __int__ = __float__ = __index__ = __getitem__ = _run
+
+
+def huge_stack() -> Exception:
+    """An error thrown from a source file that is one 10 MB line."""
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as source:
+        source.write("x" * 10_000_000)
+    try:
+        exec(compile("raise ValueError('boom')", source.name, "exec"), {"__name__": "huge"})
+    except ValueError as error:
+        return error
+    raise AssertionError("unreachable")
 
 
 class Throwing(Mapping[str, Any]):
@@ -164,7 +211,8 @@ class Replicating(Mapping[str, Any]):
 
 def render(value: Any) -> Any:
     if isinstance(value, str):
-        found = re.fullmatch(r"(error|hostile|props|bigint)\((.*)\)", value)
+        value = re.sub(r"repeat\(([^,()]*),(\d+)\)", lambda m: m.group(1) * int(m.group(2)), value).replace("$key", "tsl_sk_default")
+        found = re.fullmatch(r"(error|hostile|props|bigint)\((.*)\)", value, re.S)
         if found:
             kind, arg = found.groups()
             if kind == "error":
@@ -187,7 +235,8 @@ def snake(name: str) -> str:
 
 
 OPTION_NAMES = {"flushInterval": "flush_interval_ms"}
-ID_KEYS = {"userId": "user_id", "deviceId": "device_id", "sessionId": "session_id"}
+ID_KEYS = {"userId": "user_id", "deviceId": "device_id", "sessionId": "session_id", "eventId": "event_id", "runId": "run_id",
+           "durationMs": "duration_ms", "intervalMs": "interval_ms"}
 
 
 def ids(value: Any) -> Any:
@@ -195,20 +244,46 @@ def ids(value: Any) -> Any:
 
 
 class Run:
-    def __init__(self, case: dict[str, Any]) -> None:
+    def __init__(self, case: dict[str, Any], heartbeats: bool = False, sink: str | None = None) -> None:
         self.case = case
         self.lines = Lines()
         self.host_requests: list[dict[str, Any]] = []
         self.clients: dict[str, tasalio.Client] = {}
         self.scripts: dict[str, Script] = {}
         self.closing: dict[str, Any] = {}
+        self.ordered = heartbeats
+        self.clock = [0.0] if heartbeats else None
+        self.child = sink is not None
+        self.undo: list[Any] = []
+        self.heartbeat: Any = None
         raw = render(case.get("options", {}))
         names = case.get("clients") or ["default"]
         for i, name in enumerate(names):
-            script = Script(case.get("respond") if i == 0 else None, case.get("config"), case.get("configStatus"))
+            script = Script(case.get("respond") if i == 0 else None, case.get("config"), case.get("configStatus"), sink=sink)
             self.scripts[name] = script
             self.clients[name] = self._client(raw, script, f"tsl_sk_{name}")
         self.default = names[0]
+
+    def restore(self) -> None:
+        for undo in reversed(self.undo):
+            undo()
+
+    def environ(self, values: dict[str, str]) -> None:
+        before = {name: os.environ.get(name) for name in values}
+        os.environ.update(values)
+        self.undo.append(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in before.items()])
+
+    def unresolvable(self) -> None:
+        """Name resolution that never answers, under the SDK's own transport."""
+        released = threading.Event()
+        original = socket.getaddrinfo
+
+        def never(*args: Any, **kwargs: Any) -> Any:
+            released.wait(30)
+            raise socket.gaierror("no answer")
+
+        socket.getaddrinfo = never  # type: ignore[assignment]
+        self.undo.append(lambda: (released.set(), setattr(socket, "getaddrinfo", original)))
 
     def _client(self, raw: Any, script: Script, key: str) -> tasalio.Client:
         logger = logging.getLogger(f"tasalio-test-{id(self)}")
@@ -217,15 +292,32 @@ class Run:
         logger.setLevel(logging.DEBUG)
         if raw is None:
             return tasalio.Client(None)
+        holder: dict[str, Any] = {}
         options: dict[str, Any] = {
             "key": key, "host": "https://ingest.test", "transport": script, "logger": logger,
-            "disabled_integrations": ["logging", "excepthook", "threading", "asyncio", "atexit"],
+            "disabled_integrations": ["logging", "excepthook", "threading", "asyncio", "atexit", "signals"],
         }
+        if self.clock is not None:
+            options["shutdown_timeout_ms"] = 10_000
+        if self.child:
+            # Only the flush the ending itself causes may send.
+            options.update(disabled_integrations=["logging"], flush_at=1_000_000, flush_interval_ms=3_600_000)
         for name, value in raw.items():
             if name == "hooks":
-                options.update(hooks(value))
+                options.update(hooks(value, holder))
+            elif name == "$env":
+                self.environ(value)
             elif name == "$runtime":
                 script.hang = value == "unreachableHost"
+                script.chatty = value == "chattyHttp"
+                if value == "unresolvableHost":
+                    del options["transport"]
+                    self.unresolvable()
+            elif name == "logger" and value == "hooked":
+                options["logger"] = logging.getLogger("app.sdk")
+                options["disabled_integrations"].remove("logging")
+                for hooked in ("app.sdk", "http.chatty"):
+                    logging.getLogger(hooked).setLevel(logging.DEBUG)
             elif name == "logger" and value == "throws":
                 options["logger"] = ThrowingLogger()
             elif name == "transport" and value == "throws":
@@ -236,9 +328,13 @@ class Run:
                 options["initial_scope"] = ids(value)
             else:
                 options[OPTION_NAMES.get(name, snake(name))] = value
-        client = tasalio.Client(options)
+        client = holder["client"] = tasalio.Client(options)
         if "config" in self.case or "configStatus" in self.case:
             client._config_loaded.wait(3)
+        if self.clock is not None and client._active:
+            clock = self.clock
+            client._dispatcher.now = lambda: clock[0]  # type: ignore[method-assign]
+            client._dispatcher.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)  # type: ignore[method-assign]
         return client
 
     def client(self, name: str | None) -> tasalio.Client:
@@ -262,7 +358,7 @@ class Run:
         return fn
 
     async def step(self, step: dict[str, Any]) -> None:
-        if step.get("capability") == "js":
+        if step.get("capability", "common") not in MANIFEST["capabilities"]:
             return
         started = time.monotonic()
         try:
@@ -302,8 +398,32 @@ class Run:
             else:
                 fn = args[-1] if args else None
             positional = args[:1] if do in ("startSpan", "withHeartbeat") else []
-            result = method(*positional, fn)
+            given = args[1] if do in ("startSpan", "withHeartbeat") and len(args) > 1 else None
+            result = method(*positional, fn, **({"attributes": given["attributes"]} if do == "startSpan" and given else {"options": given} if given else {}))
             return await result if asyncio.iscoroutine(result) else result
+        if do == "startHeartbeat":
+            self.heartbeat = client.start_heartbeat(args[0], ids(args[1]) if len(args) > 1 else None)
+            return None
+        if do in ("heartbeat.tick", "heartbeat.stop"):
+            getattr(self.heartbeat, do.split(".")[1])()
+            return None
+        if do == "advance":
+            assert self.clock is not None
+            for _ in range(args[0] // 1000):
+                self.clock[0] += 1
+                client._beat()
+            return None
+        if do == "query":
+            return await self.request(client, {"do": "request", "steps": [{"do": "sql", "args": args, "withinMs": step.get("withinMs")}]}, [{}])
+        if do == "sql":
+            from tasalio import django
+
+            previous, tasalio._client = tasalio._client, client
+            try:
+                django._query(lambda *a: None, args[0], None, False, {"connection": types.SimpleNamespace(vendor="sqlite")})
+            finally:
+                tasalio._client = previous
+            return None
         if do == "scope":
             scope = client.get_current_scope()
             for nested in step["steps"]:
@@ -326,7 +446,7 @@ class Run:
             return self.closing["result"]
         if do.startswith("logger."):
             return getattr(client.logger, do.split(".")[1])(*args)
-        if do in ("track", "identify") and len(args) > 2:
+        if do in ("track", "identify", "checkIn") and len(args) > 2:
             args[-1] = ids(args[-1])
         if do in ("captureException", "captureMessage") and len(args) > 1:
             args[1] = ids(args[1])
@@ -336,7 +456,7 @@ class Run:
         return await asyncio.to_thread(method, *args) if do in ("flush", "close") else method(*args)
 
     async def request(self, client: tasalio.Client, step: dict[str, Any], args: list[Any]) -> Any:
-        spec = args[0] if args and isinstance(args[0], dict) else {"method": "GET", "route": "/", "path": "/"}
+        spec = args[0] if args and isinstance(args[0], dict) and args[0] else {"method": "GET", "route": "/", "path": "/"}
         failure = Exception(args[0]) if step["do"] == "requestThatThrows" else None
         ran = []
 
@@ -414,7 +534,26 @@ class FakeSocket:
         pass
 
 
-def hooks(kind: str) -> dict[str, Any]:
+def hooks(kind: str, holder: dict[str, Any]) -> dict[str, Any]:
+    if kind == "addSecret":
+        def note(event: dict[str, Any]) -> dict[str, Any]:
+            event["payload"]["note"] = SECRET
+            return event
+
+        def value(error: dict[str, Any]) -> dict[str, Any]:
+            error["exceptions"][0]["value"] = SECRET
+            return error
+
+        return {"before_track": note, "before_send": value}
+    if kind == "reentrant":
+        def again(record: dict[str, Any]) -> dict[str, Any]:
+            client = holder["client"]
+            client.track("from_a_hook")
+            client.capture_message("from a hook")
+            assert client.flush() is False
+            return record
+
+        return {"before_track": again, "before_send": again}
     if kind == "poisonProperty":
         def poison(event: dict[str, Any]) -> dict[str, Any]:
             if event.get("name") == "poison":
@@ -452,10 +591,13 @@ def wire(script: Script) -> list[dict[str, Any]]:
     out = []
     for request in script.requests:
         path, body = request["path"], request["body"]
-        if path.startswith("/v1/check-ins/"):
+        if path == "/v1/check-ins":
+            out.append({"endpoint": path, "kind": "checkIn", "item": body})
+        elif path.startswith("/v1/check-ins/"):
             token, _, signal = path[len("/v1/check-ins/"):].partition("/")
-            out.append({"endpoint": "check-in", "kind": "checkIn", "item": {
-                "token": token, "signal": signal, "rid": request["query"].get("rid"), "body": body if isinstance(body, str) else ""}})
+            out.append({"endpoint": "ping", "kind": "ping", "item": {
+                "token": token, "signal": signal, "rid": request["query"].get("rid"), "body": body if isinstance(body, str) else "",
+                "authorization": request["headers"].get("Authorization")}})
         elif path == "/v1/batch":
             out += [{"endpoint": path, "kind": "item", "item": i} for i in body.get("batch") or []]
             out += [{"endpoint": path, "kind": "identify", "item": i} for i in body.get("identify") or []]
@@ -494,7 +636,11 @@ def match(expected: Any, actual: Any, memory: dict[str, Any]) -> bool:
             return isinstance(actual, str) and re.search(expected["pattern"], actual) is not None
         if set(expected) == {"equals"}:
             return actual == memory.get(expected["equals"])
-        return isinstance(actual, dict) and all(match(v, actual.get(k), memory) for k, v in expected.items())
+        if not isinstance(actual, dict):
+            return False
+        # Header names compare without case; no other key differs only by case.
+        lowered = {k.lower(): v for k, v in actual.items() if isinstance(k, str)}
+        return all(match(v, actual.get(k, lowered.get(k.lower())), memory) for k, v in expected.items())
     if isinstance(expected, list):
         return isinstance(actual, list) and len(actual) >= len(expected) and all(match(e, a, memory) for e, a in zip(expected, actual, strict=False))
     return bool(expected == actual)
@@ -505,17 +651,19 @@ def check(run: Run) -> None:
     memory: dict[str, Any] = {}
     sent = {name: wire(script) for name, script in run.scripts.items()}
 
-    def candidates(entry: dict[str, Any]) -> list[dict[str, Any]]:
-        records = sent[entry.get("client") or run.default]
-        if "checkIn" in entry:
-            return [r["item"] for r in records if r["kind"] == "checkIn" and match(entry["checkIn"], r["item"], memory)]
+    def candidates(entry: dict[str, Any], after: int = -1) -> list[tuple[int, dict[str, Any]]]:
+        records = list(enumerate(sent[entry.get("client") or run.default]))[after + 1:]
+        for kind in ("checkIn", "ping"):
+            if kind in entry:
+                return [(i, r["item"]) for i, r in records if r["kind"] == kind and match(entry[kind], r["item"], memory)]
         kind = "identify" if "identify" in entry else "item"
         want = entry.get(kind, {})
-        return [r["item"] for r in records if r["endpoint"] == entry.get("endpoint") and r["kind"] == kind and match(want, r["item"], memory)]
+        return [(i, r["item"]) for i, r in records if r["endpoint"] == entry.get("endpoint") and r["kind"] == kind and match(want, r["item"], memory)]
 
+    last = -1
     for entry in expect.get("sent") or []:
         found = None
-        for item in candidates(entry):
+        for index, item in candidates(entry, last if run.ordered else -1):
             if any(item.get(f) is None or item.get(f) != memory.get(label) for f, label in (entry.get("same") or {}).items()):
                 continue
             if any(not item.get(f) or item.get(f) == memory.get(label) for f, label in (entry.get("differs") or {}).items()):
@@ -523,9 +671,9 @@ def check(run: Run) -> None:
             limit = entry.get("maxTopLevelKeys")
             if limit and len(set().union(*(set(item.get(f) or {}) for f in limit["of"]))) > limit["max"]:
                 continue
-            found = item
+            found, last = item, index
             break
-        assert found is not None, f"not sent: {json.dumps(entry)}\nsent: {json.dumps(sent, default=str)[:3000]}"
+        assert found is not None, f"not sent: {json.dumps(entry)}\nsent: {json.dumps(sent, default=str)[:1500]}"
         for field, label in (entry.get("capture") or {}).items():
             memory[label] = found.get(field)
     for entry in expect.get("notSent") or []:
@@ -543,7 +691,8 @@ def check(run: Run) -> None:
             for d in (body.get("client_report") or {}).get("discarded") or []:
                 totals[(d["reason"], d["category"])] = totals.get((d["reason"], d["category"]), 0) + d["quantity"]
         for want in expect["report"]:
-            assert totals.get((want["reason"], want["category"])) == want["quantity"], f"report {want}, got {totals}"
+            got = totals.get((want["reason"], want["category"]), 0)
+            assert got == want["quantity"] if "quantity" in want else got > 0, f"report {want}, got {totals}"
     for want in expect.get("hostRequests") or []:
         assert any(r["url"] == want["url"] and match(want.get("headers") or {}, r["headers"], memory) for r in run.host_requests), \
             f"host request {want} not made as expected: {run.host_requests}"
@@ -557,6 +706,23 @@ def check(run: Run) -> None:
     if "spanCount" in expect:
         spans = sum(1 for r in sent[run.default] if r["endpoint"] == "/v1/traces")
         assert spans == expect["spanCount"], f"{spans} spans sent"
+    requests = [r for script in run.scripts.values() for r in script.requests]
+    for secret in expect.get("neverSent") or []:
+        secret = secret.replace("$key", "tsl_sk_default")
+        leaked = [r["path"] for r in requests if secret in r["raw"] or secret in json.dumps(r["body"], ensure_ascii=False)]
+        assert not leaked, f"{secret!r} was sent to {leaked}"
+    for endpoint, count in (expect.get("itemCount") or {}).items():
+        actual = sum(1 for r in sent[run.default] if r["endpoint"] == endpoint and r["kind"] == "item")
+        assert actual == count, f"{endpoint}: {actual} items, wanted {count}"
+    if "first" in expect:
+        first = next(r["path"] for r in run.scripts[run.default].requests if records_in(r) > 0)
+        assert first == expect["first"], f"the first request with a record went to {first}"
+    if expect.get("strictJson"):
+        for request in requests:
+            if request["raw"]:
+                json.loads(request["raw"].encode("latin-1").decode("utf-8"), parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)))
+    if "sideEffects" in expect:
+        assert SideEffect.calls == expect["sideEffects"], f"app code ran {SideEffect.calls} times"
 
 
 def host_functions(names: list[str]) -> None:
@@ -590,8 +756,49 @@ def pings_sent(client: tasalio.Client) -> None:
         pass
 
 
-async def execute(case: dict[str, Any]) -> None:
-    run = Run(case)
+class Ended:
+    """What a fixture's own process left behind: its requests, read back from the file it wrote them to."""
+
+    def __init__(self, case: dict[str, Any], requests: list[dict[str, Any]]) -> None:
+        self.case = case
+        self.default = "default"
+        self.scripts = {"default": Script()}
+        self.scripts["default"].requests = requests
+        self.lines = Lines()
+        self.host_requests: list[dict[str, Any]] = []
+        self.ordered = False
+
+
+def execute_apart(case: dict[str, Any]) -> None:
+    """A fixture that ends its process, by a signal or an uncaught error, runs in one of its own."""
+    with tempfile.TemporaryDirectory() as folder:
+        sink = os.path.join(folder, "requests.jsonl")
+        open(sink, "w").close()
+        done = subprocess.run([sys.executable, __file__, json.dumps(case), sink], capture_output=True, text=True, timeout=60, check=False)
+        with open(sink, encoding="utf-8") as lines:
+            requests = [json.loads(line) for line in lines]
+    check(Ended(case, requests))  # type: ignore[arg-type]
+    want = (case.get("expect") or {}).get("exitCode")
+    if want is not None:
+        code = 128 - done.returncode if done.returncode < 0 else done.returncode
+        assert code == want, f"exited with {code}, wanted {want}: {done.stderr[-2000:]}"
+
+
+def end_process(case: dict[str, Any], sink: str) -> None:
+    import signal
+
+    run = Run(case, sink=sink)
+    *steps, ending = case["steps"]
+    asyncio.run(run.steps(steps))
+    if ending["do"] == "crash":
+        raise Exception(ending["args"][0])
+    os.kill(os.getpid(), getattr(signal, ending["args"][0]))
+    time.sleep(30)
+
+
+async def execute(case: dict[str, Any], heartbeats: bool = False) -> None:
+    SideEffect.calls = 0
+    run = Run(case, heartbeats)
     try:
         await run.steps(case.get("steps") or [])
         host_functions(case.get("host") or [])
@@ -601,3 +808,8 @@ async def execute(case: dict[str, Any]) -> None:
     finally:
         for client in run.clients.values():
             client.close(100)
+        run.restore()
+
+
+if __name__ == "__main__":
+    end_process(json.loads(sys.argv[1]), sys.argv[2])
