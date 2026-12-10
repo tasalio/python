@@ -799,9 +799,20 @@ class Client:
         user, device, session, ok = self._identity(scope, opts)
         lines = self.options.source_context_lines
         synthetic = error is None
+        now = time.monotonic()
+        shape: tuple[Any, ...] | None = None
+        thrown = error.__traceback__ if error is not None else None
+        if error is not None and thrown is not None:
+            # A repeat is told from where it was raised, before its stack is read.
+            while thrown.tb_next is not None:
+                thrown = thrown.tb_next
+            shape = (type(error).__qualname__, _errors.describe(error), thrown.tb_frame.f_code.co_filename, thrown.tb_lineno, user, device)
+            if self._recent.get(shape, 0.0) > now:
+                self._count("deduplicated", "error")
+                return ""
         if error is not None:
             chain = _errors.exceptions(error, lines)
-            if error.__traceback__ is None:
+            if thrown is None:
                 # Never thrown, so it has no stack of its own: the capture site's stands in.
                 chain[0]["stack"] = _errors.frames_here(lines)
                 synthetic = True
@@ -811,12 +822,12 @@ class Client:
         if any(n in text for n in _errors.NOISE) or self._ignored(error, kind, text):
             self._count("event_processor", "error")
             return ""
-        top = chain[0]["stack"][-1] if chain[0]["stack"] else {}
-        shape = (kind, text, top.get("file"), top.get("line"), user, device)
-        now = time.monotonic()
-        if self._recent.get(shape, 0.0) > now:
-            self._count("deduplicated", "error")
-            return ""
+        if shape is None:
+            top = chain[0]["stack"][-1] if chain[0]["stack"] else {}
+            shape = (kind, text, top.get("file"), top.get("line"), user, device)
+            if self._recent.get(shape, 0.0) > now:
+                self._count("deduplicated", "error")
+                return ""
         if len(self._recent) > 1000:
             self._recent = {k: v for k, v in self._recent.items() if v > now}
         self._recent[shape] = now + 1.0

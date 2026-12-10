@@ -160,6 +160,24 @@ def test_a_fault_is_a_failure_within_the_one_deadline(ingest: Ingest, monkeypatc
     assert (decision.action, decision.wait, decision.network) == (case["action"], 0, False)
 
 
+def test_a_hanging_ingest_costs_one_thread_no_memory_past_the_cap_and_no_time_at_close(ingest: Ingest) -> None:
+    ingest.mode = "slow"
+    requests: list[str] = []
+    send = HttpTransport(ingest.url, None, lambda *a: None)
+    c = tasalio.Client(key="tsl_sk_x", host=ingest.url, default_integrations=False, flush_at=10, max_queue_bytes=50_000, shutdown_timeout_ms=200,
+                       transport=lambda *args: (requests.append(args[1]), send(*args))[1])
+    for _ in range(20):
+        c.track("held")
+    time.sleep(0.2)
+    for _ in range(3000):
+        c.track("event", {"pad": "x" * 100})
+    assert len(requests) == 1, "each request has a thread, so one hanging request is one thread however much is queued behind it"
+    assert 0 < c._dispatcher.bytes <= 50_000
+    started = time.monotonic()
+    assert not c.close()
+    assert time.monotonic() - started < 0.3
+
+
 @pytest.mark.parametrize("stall", ["drip", "dns"])
 def test_one_deadline_covers_the_whole_request(ingest: Ingest, monkeypatch: Any, stall: str) -> None:
     ingest.mode = "drip"

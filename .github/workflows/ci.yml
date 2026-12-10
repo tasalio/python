@@ -64,6 +64,21 @@ jobs:
       - run: mypy
       - run: pip install build && python -m build
 
+  # Spec section 27. A counter fails over its budget or 10% over the base branch, a timing at twice the base, both measured on this runner.
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - name: The base branch's numbers
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "origin/$GITHUB_BASE_REF"
+          cd "$RUNNER_TEMP/base" && PYTHONPATH=. python benchmarks/bench.py --json "$RUNNER_TEMP/base.json"
+      - run: PYTHONPATH=. python benchmarks/bench.py --base "$RUNNER_TEMP/base.json"
+
   spec:
     runs-on: ubuntu-latest
     steps:

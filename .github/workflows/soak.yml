@@ -1,0 +1,18 @@
+name: soak
+on:
+  schedule: [{cron: "17 3 * * *"}]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Spec section 27: 30 minutes at 200 requests a second against an ingest that hangs every other 5 minutes.
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: PYTHONPATH=. python benchmarks/bench.py --soak 1800

@@ -247,7 +247,9 @@ class Span:
 
 def iso_now() -> str:
     t = time.time()
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
+    g = time.gmtime(t)
+    # strftime allocates 4 KiB a call.
+    return f"{g.tm_year:04d}-{g.tm_mon:02d}-{g.tm_mday:02d}T{g.tm_hour:02d}:{g.tm_min:02d}:{g.tm_sec:02d}.{int(t * 1000) % 1000:03d}Z"
 
 
 def header(headers: object, name: str) -> str | None:

@@ -143,9 +143,10 @@ Each worker child sends what it queued when it exits, `max_tasks_per_child` incl
 
 ## Logs
 
-Every logger's records at INFO and above, with their `extra` fields, are sent as logs on the current
-trace, whatever handlers `dictConfig` sets up and including loggers with `propagate = False`. A
-logger still needs its level to let a record through (the root logger's default is WARNING).
+Every logger's records at `log_level` (`info`) and above, with their `extra` fields, are sent as logs
+on the current trace under the logger's name, whatever handlers `dictConfig` sets up and including
+loggers with `propagate = False`. A logger still needs its level to let a record through (the root
+logger's default is WARNING). Over `max_logs_per_second` the rest are dropped and counted.
 `logger.exception(...)` is also sent as an error with mechanism `logger`. To choose loggers yourself,
 pass `disabled_integrations=["logging"]` and add a `tasalio.LoggingHandler`.
 `tasalio.logger.info("paid", {"order": 7})` logs without the `logging` module. For loguru:
@@ -167,17 +168,28 @@ message. `tasalio.start_span("rebuild", fn)` traces a block; it also works as a 
 ## Heartbeats
 
 ```python
-@tasalio.monitor("<token>")
-def rebuild_index(): ...
+@tasalio.monitor("nightly-sync", schedule="0 3 * * *", timezone="Europe/Amsterdam", grace=10)
+def nightly_sync(): ...
 
-with tasalio.monitor("<token>"):
+with tasalio.monitor("rebuild-index"):
     rebuild_index()
+
+beat = tasalio.start_heartbeat("mail-worker")  # ok now and every minute until beat.stop() or close()
 ```
 
-`monitor` pings start, then ok, or fail with the error; `sys.exit(3)` reports exit code 3. It works on
-async functions too. `tasalio.check_in(token, "ok")` sends one signal yourself. Pings never raise and
-never make the job wait: they are queued in order, and sent in the background and at `flush`, `close`
-and exit.
+A heartbeat is addressed by its handle, the name it has in Tasalio. `monitor` checks in start, then
+ok, or fail with the error as `Type: message`; `sys.exit(3)` reports exit code 3. It works on async
+functions too, and the run is its own scope, so its errors and logs link to it. The keyword
+arguments (`name`, `schedule` or `interval_seconds`, `timezone`, `grace` in minutes) create the
+heartbeat when the handle is new and update it after; without them an unknown handle is logged once
+and left alone. `tasalio.check_in("nightly-sync", "ok", {"duration_ms": 5200, "output": "..."})`
+sends one check-in yourself, and takes an exit code as its status. `start_heartbeat` is for a worker
+that runs for good; `beat.tick()` sends one now.
+
+Check-ins never raise and never make the job wait: they are queued in order, retried up to three
+times, and sent in the background and at `flush`, `close` and exit. A run still open at `close` or a
+signal is failed. In a `development`, `local` or `test` environment heartbeats are off unless
+`heartbeats=True`. A handle of 32 hex characters is taken as a heartbeat's ping token.
 
 ## OpenTelemetry
 
@@ -209,8 +221,9 @@ returns (async handlers flush off the event loop). Work that ends with `os._exit
 
 `tasalio.flush(timeout_ms)` waits until what is queued is sent and returns `True` when all of it was
 accepted. `tasalio.close(timeout_ms)` does the same, then refuses new work; it runs at exit by
-itself. `os._exit` skips it, so call `close()` before. The SDK installs no SIGTERM handler: servers
-that exit normally on SIGTERM (gunicorn, uvicorn, Celery) run it.
+itself. `os._exit` skips it, so call `close()` before. On SIGTERM or SIGINT with no handler of the
+app's or its server's, the SDK flushes within `shutdown_timeout_ms` and lets the signal end the
+process as it would have; `handle_signals=False` leaves signals alone.
 
 ## Check the setup
 
@@ -230,28 +243,54 @@ The SDK sends with the standard library only. It uses `HTTPS_PROXY`, `HTTP_PROXY
 the environment. For a corporate or self-signed CA, set `ca_certs="/path/ca.pem"`, or
 `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE`; otherwise the system's certificates are used (the Windows
 certificate store on Windows). If ingest is down, slow, rate limiting or answering garbage, your app
-does not wait: records stay queued (at most `max_queue_size`), retries back off, and a `flush` or
-`close` never waits longer than its timeout.
+does not wait: records stay queued (at most `max_queue_size` and `max_queue_bytes`; spans go first,
+then logs, then events, errors last), retries back off, and a `flush` or `close` never waits longer
+than its timeout. An HTML answer, such as a captive portal's or a proxy's sign-in page, is treated
+as the network failing, never as ingest's.
+
+## What is never sent
+
+Values under a sensitive key (password, token, secret, cookie and the like, or one in
+`redacted_keys`) are sent as `[Filtered]`. So is anything shaped like a secret inside any string:
+private keys, credentials in URLs and query strings, `password=...` assignments, JWTs, cloud and
+payment provider keys, `Bearer` and `Basic` credentials, card numbers and IBANs. That covers
+properties, context, tags, traits, breadcrumbs, error messages, source lines, log bodies, span
+names, attributes and heartbeat output, and it runs after your `before_*` hooks, so a hook cannot
+put a secret back. The secret key itself, the strings in `redact_values`, and the values of
+environment variables whose names look secret are filtered wherever they appear. SQL in spans has
+its literals replaced. Request bodies are never read.
 
 ## Overhead
 
-Measured with `python benchmarks/bench.py` (Python 3.12, an arm64 Mac, in
-Docker):
+Measured in CI with `python benchmarks/bench.py` against the budgets of the SDK specification; a
+pull request fails when a counter passes its budget or grows 10%, or a timing doubles. On Python
+3.12, an arm64 Mac, in Docker:
 
-| | |
-|---|---|
-| `track` in the calling thread | 6 µs |
-| `logger.info` in the calling thread | 5 µs |
-| `capture_exception` in the calling thread | 40 µs |
-| CPU per record on the send path (JSON and gzip) | 1.4 µs |
-| Memory of a full queue (1000 events) | 380 KiB |
-| Latency added to a request by the WSGI or ASGI middleware | 15 µs |
+| | | Budget |
+|---|---|---|
+| `track` in the calling thread | 7.9 µs | 10 µs |
+| Allocated by one `track` | 1232 B | 4096 B |
+| `track` while ingest hangs | 14.5 µs |  |
+| `logger.info` in the calling thread | 5.9 µs |  |
+| `capture_exception`, the first of its kind | 27.3 µs | 100 µs |
+| `capture_exception`, deduplicated | 1.2 µs | 5 µs |
+| Added to a WSGI request, p50 | 18.7 µs | 20 µs |
+| Added to a WSGI request, p99 | 66.4 µs | 100 µs |
+| Allocated per WSGI request | 2858 B | 8192 B |
+| Added to an ASGI request, p50 | 18.4 µs | 20 µs |
+| Added to an ASGI request, p99 | 62.0 µs | 100 µs |
+| Allocated per ASGI request | 5002 B | 8192 B |
+| CPU per record on the send path (JSON and gzip) | 1.3 µs | 5 µs |
+| Memory of a queue of 1,000 records of 1 KiB | 1131 KiB | 2048 KiB |
+| Requests to send 1,000 events | 2  |  |
+| Connections opened over 5 flushes | 1  |  |
 
 ## Options
 
 Every option has a default; `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `TASALIO_DEBUG`,
-`TASALIO_RELEASE`, `TASALIO_ENVIRONMENT`, `TASALIO_SERVICE` and `TASALIO_TRACES_SAMPLE_RATE` fill
-what the code leaves out. Code wins over the environment.
+`TASALIO_RELEASE`, `TASALIO_ENVIRONMENT`, `TASALIO_SERVICE`, `TASALIO_TRACES_SAMPLE_RATE`,
+`TASALIO_LOG_LEVEL`, `TASALIO_MAX_LOGS_PER_SECOND`, `TASALIO_HANDLE_SIGNALS` and `TASALIO_HEARTBEATS`
+fill what the code leaves out. Code wins over the environment.
 
 | Option | Default | |
 |---|---|---|
@@ -265,14 +304,25 @@ what the code leaves out. Code wins over the environment.
 | `errors`, `events`, `logs`, `traces` | `True` | Turn a product off |
 | `error_sample_rate`, `event_sample_rate`, `traces_sample_rate` | `1.0` | 0 to 1 |
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
-| `max_queue_size` | `1000` | Records kept while the host is down; the oldest go first |
+| `max_queue_size`, `max_queue_bytes` | `10000`, 16 MiB | Records kept while the host is down; the oldest go first. Logs and spans each have their own count and never push out an event or an error |
+| `max_batch_size` | `1000` | Records in one request; halved after a timeout |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | |
+| `handle_signals` | `True` | Flush on SIGTERM and SIGINT when nothing else handles them |
+| `server_name` | | Sent as `host.name` and `$server_name`; the machine's host name is never read |
+| `log_level` | `info` | The lowest level sent: `trace`, `debug`, `info`, `warn`, `error`, `fatal` or `off` |
+| `max_logs_per_second` | `1000` | Logs over this rate are dropped and counted; `0` for no limit |
+| `max_errors_per_minute` | `100` | Errors of one kind sent in a minute |
+| `source_context_lines` | `5` | Source lines sent around each frame; `0` for none |
+| `heartbeats` | off in development, else on | |
 | `ca_certs` | `SSL_CERT_FILE`, then `REQUESTS_CA_BUNDLE` | A CA bundle file or directory for ingest's certificate |
 | `send_default_pii` | `False` | Send every request header, not only accept, accept-language, content-length, content-type, host, referer and user-agent; values of auth, key, token, cookie and similar headers stay `[Filtered]` |
-| `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |
+| `redacted_keys` | | Keys (words or patterns) filtered besides the built-in password, token, cookie and the like |
+| `redact_values` | | Strings filtered wherever they appear |
+| `redact_env_values` | `True` | Filter the values of environment variables whose names are sensitive keys |
+| `request_headers` | | Request headers sent with errors besides the default ones |
 | `ignore_errors` | | Exception classes, strings or patterns; matching errors are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (a dict) or return `None` to drop it |
-| `default_integrations` | `True` | `excepthook`, `threading`, `asyncio`, `unraisable`, `atexit`, `logging`, `http`, `otel` |
+| `default_integrations` | `True` | `excepthook`, `threading`, `asyncio`, `unraisable`, `atexit`, `signals`, `logging`, `http`, `otel` |
 | `disabled_integrations` | | Names from the list above to leave off |
 | `trace_propagation_targets` | none | Hosts (strings or patterns) that get `traceparent` and `baggage` on outgoing calls |
 | `initial_scope` | | `{"tags": {...}, "context": {...}}` on every record, kept by `reset()` |
