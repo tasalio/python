@@ -34,6 +34,8 @@ MAX_ATTEMPTS = 10
 MAX_PINGS = 100
 PING_ATTEMPTS = 3
 PENDING, ACCEPTED, FAILED = 0, 1, 2
+# A connection the far end dropped, in each OS's words: a reset (and http.client's RemoteDisconnected), Windows' abort, a broken pipe.
+DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 
 # Set while the SDK itself is sending, so the outgoing-request instrumentation leaves it alone.
 sending: contextvars.ContextVar[bool] = contextvars.ContextVar("tasalio_sending", default=False)
@@ -188,18 +190,19 @@ class HttpTransport:
     def __call__(self, method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> tuple[int, Mapping[str, str], bytes]:
         if self.pid != os.getpid():
             self._fresh()
+        ends = time.monotonic() + timeout
         outcome: list[Any] = []
         conns: list[http.client.HTTPConnection] = []
         attempt = functools.partial(self._attempt, outcome, conns, method, url, body, headers, timeout)
         # A socket timeout bounds each read, not the request, and nothing bounds a DNS lookup, so the request runs
-        # on its own thread and is given up at the deadline.
+        # on its own thread and is given up at the deadline, however late that thread starts.
         worker = threading.Thread(target=contextvars.copy_context().run, args=(attempt,), name="tasalio-request", daemon=True)
         try:
             worker.start()
         except RuntimeError:
             attempt()
         else:
-            worker.join(timeout)
+            worker.join(max(0.0, ends - time.monotonic()))
         if not outcome:
             for conn in conns:
                 _abort(conn)
@@ -242,7 +245,7 @@ class HttpTransport:
             conn.request(method, target, body=body if method == "POST" else None, headers={**headers, **extra})
             response = conn.getresponse()
             data = response.read(65537)
-        except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+        except DROPPED:
             conn.close()
             if reused:
                 return self._request(method, url, body, headers, timeout, keep, conns)
@@ -742,7 +745,7 @@ class Dispatcher:
             return int(status), response_headers or {}, raw or b"", int(status) == 0
         except Exception as error:
             self.say("debug", f"network:{path}", f"{path} failed: {error!r}")
-            return 0, {}, b"", isinstance(error, (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+            return 0, {}, b"", isinstance(error, (TimeoutError, *DROPPED))
         finally:
             sending.reset(token)
 

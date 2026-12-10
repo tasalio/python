@@ -160,6 +160,52 @@ def test_a_fault_is_a_failure_within_the_one_deadline(ingest: Ingest, monkeypatc
     assert (decision.action, decision.wait, decision.network) == (case["action"], 0, False)
 
 
+class Dropped:
+    """A kept-alive socket the far end has closed, as each OS reports it on the next send."""
+
+    def __init__(self, error: type[OSError]) -> None:
+        self.error = error
+
+    def settimeout(self, timeout: float) -> None:
+        pass
+
+    def sendall(self, data: bytes) -> None:
+        raise self.error()
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError, ConnectionAbortedError, BrokenPipeError])
+def test_a_kept_alive_connection_dropped_in_any_os_form_is_sent_again_once(ingest: Ingest, error: type[OSError]) -> None:
+    transport = HttpTransport(ingest.url, None, lambda *a: None)
+    assert transport("POST", ingest.url + "/v1/batch", b"{}", {}, 2)[0] == 202
+    assert transport.conn is not None
+    conn = transport.conn[1]
+    assert conn.sock is not None
+    conn.sock.close()
+    conn.sock = Dropped(error)
+    assert transport("POST", ingest.url + "/v1/batch", b"{}", {}, 2)[0] == 202
+    assert ingest.paths == ["/v1/batch", "/v1/batch"]
+
+
+def test_a_request_gives_up_at_its_deadline_however_late_its_thread_starts(ingest: Ingest, monkeypatch: Any) -> None:
+    ingest.mode = "slow"
+
+    class Late(threading.Thread):
+        def start(self) -> None:
+            # As when another thread holds the GIL, which loading Windows' certificate store does.
+            time.sleep(0.2)
+            super().start()
+
+    monkeypatch.setattr(threading, "Thread", Late)
+    transport = HttpTransport(ingest.url, None, lambda *a: None)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        transport("POST", ingest.url + "/v1/batch", b"{}", {}, 0.3)
+    assert time.monotonic() - started < 0.4
+
+
 def test_a_hanging_ingest_costs_one_thread_no_memory_past_the_cap_and_no_time_at_close(ingest: Ingest) -> None:
     ingest.mode = "slow"
     requests: list[str] = []
