@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (unreleased)
+
+### Behaviour
+
+- Spans lose token-like path segments and queries in `url.full`, `http.url`, `url.path` and `http.target`, OpenTelemetry spans from `tasalio.otel` included, after `before_send_span`; `url.query` passes the value patterns. Before, an OpenTelemetry span sent its URLs with only the value patterns applied, so a token in a path reached Tasalio. Spec 1.5.1.
+
 ## 0.3.0
 
 ### Behaviour

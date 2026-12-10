@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._client import Client
-from ._normalize import fnv1a
+from ._normalize import fnv1a, reduce_span_urls
 from ._transport import SPANS, otlp_attributes
 
 __all__ = ["setup"]
@@ -119,7 +119,7 @@ def _exporter(client: Client) -> Any:
                         "traceId": format(context.trace_id, "032x"), "spanId": format(context.span_id, "016x"),
                         "name": span.name, "kind": span.kind.value + 1,
                         "startTimeUnixNano": str(span.start_time), "endTimeUnixNano": str(span.end_time),
-                        "attributes": otlp_attributes(client._attr_norm.props(dict(span.attributes or {}))),
+                        "attributes": otlp_attributes(client._attr_norm.props(reduce_span_urls(dict(span.attributes or {})))),
                         "status": {"code": span.status.status_code.value, **({"message": span.status.description} if span.status.description else {})},
                     }
                     if parent is not None:

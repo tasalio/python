@@ -49,6 +49,16 @@ def reduce_url(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], reduce_path(parts.path), "", ""))
 
 
+SPAN_URLS = {"url.full": reduce_url, "http.url": reduce_url, "url.path": reduce_path, "http.target": reduce_path}
+
+
+def reduce_span_urls(attributes: object) -> object:
+    """A span's URL attributes reduced, whoever made the span (spec section 19.5)."""
+    if not isinstance(attributes, Mapping):
+        return attributes
+    return {k: SPAN_URLS[k](v) if k in SPAN_URLS and isinstance(v, str) else v for k, v in attributes.items()}
+
+
 def request_headers(headers: Mapping[str, object], pii: bool, scrub: Scrubber, extra: Iterable[object] = ()) -> dict[str, str]:
     """The headers of an incoming request that may leave: the seven safe ones and `extra`, or all of them with pii."""
     allowed = SAFE_HEADERS.union(name.lower() for name in extra if isinstance(name, str))

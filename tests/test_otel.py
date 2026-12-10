@@ -46,3 +46,32 @@ def test_otel_setup_exports_spans_with_identity() -> None:
     assert result.returncode == 0, result.stderr
     out = result.stdout.strip().splitlines()[-1]
     assert out == '{"names": ["GET", "handler", "own"], "identity": {"device.id": "d5", "session.id": "s5"}, "trace": true}', out + result.stderr
+
+
+def test_otel_span_urls_are_reduced() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    code = textwrap.dedent("""
+        import gzip, json, tasalio, tasalio.otel
+        from opentelemetry import trace
+        sent = []
+        def transport(method, url, body, headers, timeout):
+            if headers.get("Content-Encoding") == "gzip": body = gzip.decompress(body)
+            sent.append((url, json.loads(body) if body else None))
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        c = tasalio.init(key="tsl_sk_x", host="https://h", transport=transport, default_integrations=False, integrations=[])
+        assert tasalio.otel.setup(instrument=False)
+        url = "https://x.test/reset/abcdef0123456789abcdef?token=secret123&card=4111111111111111"
+        with trace.get_tracer("app").start_as_current_span("GET", attributes={
+            "url.full": url, "http.url": url, "url.path": "/reset/abcdef0123456789abcdef",
+            "http.target": "/reset/abcdef0123456789abcdef?token=secret123", "url.query": "token=secret123&card=4111111111111111"}):
+            pass
+        c.flush()
+        span = next(s for u, b in sent if u.endswith("/v1/traces") for rs in b["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"])
+        print(json.dumps({a["key"]: a["value"]["stringValue"] for a in span["attributes"] if a["key"].startswith(("url.", "http."))}, sort_keys=True))
+    """)
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == (
+        '{"http.target": "/reset/*", "http.url": "https://x.test/reset/*", "url.full": "https://x.test/reset/*", '
+        '"url.path": "/reset/*", "url.query": "token=[Filtered]&card=[Filtered]"}'
+    )

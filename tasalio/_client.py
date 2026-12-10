@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from . import _errors
-from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, label, parse_traits, reduce_path, reduce_url, request_headers, valid_id
+from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, label, parse_traits, reduce_path, reduce_span_urls, reduce_url, request_headers, valid_id
 from ._options import DEVELOPMENT, Options, parse
 from ._redact import FILTERED, SLACK, Scrubber, matches, tail, truncate, words
 from ._scope import (
@@ -707,7 +707,7 @@ class Client:
             return
         hook = None if self._hooking.get() else self.options.before_send_span
         norm = self._attr_norm if hook is None else self._attr_raw
-        attributes = norm.props(span.attributes, MAX_ATTRIBUTES - 3)
+        attributes = norm.props(span.attributes if hook else reduce_span_urls(span.attributes), MAX_ATTRIBUTES - 3)
         attributes.update(self._identity_attributes(span.scope))
         readable: dict[str, Any] = {
             "name": norm.text(span.name, 512), "trace_id": span.trace_id, "span_id": span.span_id, "parent_span_id": span.parent_id,
@@ -722,7 +722,7 @@ class Client:
             for key, limit in (("name", 512), ("error", 1024)):
                 if readable.get(key) is not None:
                     readable[key] = self._scrub.text(readable[key] if isinstance(readable[key], str) else label(readable[key]), limit)
-            readable["attributes"] = self._attr_norm.props(readable.get("attributes"), MAX_ATTRIBUTES)
+            readable["attributes"] = self._attr_norm.props(reduce_span_urls(readable.get("attributes")), MAX_ATTRIBUTES)
         otlp: dict[str, Any] = {
             "traceId": readable["trace_id"], "spanId": readable["span_id"], "name": readable["name"], "kind": readable["kind"],
             "startTimeUnixNano": str(readable["start_time_unix_nano"]), "endTimeUnixNano": str(readable["end_time_unix_nano"]),
