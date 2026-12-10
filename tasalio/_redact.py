@@ -134,6 +134,12 @@ def words(key: str) -> list[str]:
     return _SPLIT.sub(r"\1\3 \2\4", key).lower().replace("_", " ").replace("-", " ").replace(".", " ").split()
 
 
+def matches(key: str, runs: Iterable[list[str]]) -> bool:
+    """Whether one of runs appears in key's words as a run (spec section 19.2)."""
+    found = words(key)
+    return any(found[i:i + len(run)] == run for run in runs for i in range(len(found) - len(run) + 1))
+
+
 def truncate(text: str, max_bytes: int) -> str:
     """Valid UTF-8 of at most max_bytes, cut on a code point. A lone surrogate becomes U+FFFD."""
     if text.isascii():
@@ -174,11 +180,7 @@ class Scrubber:
         if known is None:
             if len(self._known) >= 4096:
                 self._known.clear()
-            found = words(name)
-            known = self._known[name] = (
-                any(found[i:i + len(run)] == run for run in self.runs for i in range(len(found) - len(run) + 1))
-                or any(pattern.search(name) for pattern in self.patterns)
-            )
+            known = self._known[name] = matches(name, self.runs) or any(pattern.search(name) for pattern in self.patterns)
         return known
 
     def text(self, text: str, limit: int) -> str:
@@ -192,5 +194,7 @@ class Scrubber:
         return truncate(text, limit)
 
     def env(self, environ: Mapping[str, str]) -> list[str]:
-        """The values of environment variables named like secrets: the only way to catch a secret with no shape."""
-        return [v for k, v in environ.items() if len(v.encode("utf-8", "replace")) >= 12 and not v.isdigit() and self.key(k)]
+        """The values of environment variables named like secrets: the only way to catch a secret with no shape. PWD and
+        OLDPWD match "pwd", and the working directory would filter every path in every stack."""
+        return [v for k, v in environ.items()
+                if len(v.encode("utf-8", "replace")) >= 12 and not v.isdigit() and k not in ("PWD", "OLDPWD") and self.key(k)]

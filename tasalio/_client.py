@@ -24,7 +24,7 @@ from typing import Any
 from . import _errors
 from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, label, parse_traits, reduce_path, reduce_url, request_headers, valid_id
 from ._options import DEVELOPMENT, Options, parse
-from ._redact import FILTERED, SLACK, Scrubber, tail, truncate
+from ._redact import FILTERED, SLACK, Scrubber, matches, tail, truncate, words
 from ._scope import (
     CLIENT,
     CONSUMER,
@@ -100,7 +100,7 @@ class _Scrubber(Scrubber):
         if scope is None or scope.key_resolver is None:
             return False
         try:
-            return name in scope.key_resolver()
+            return matches(name, (words(entry) for entry in scope.key_resolver() if isinstance(entry, str)))
         except Exception:
             return False
 
@@ -303,7 +303,8 @@ class Client:
             opts.host, key, opts.transport or HttpTransport(opts.host, opts.ca_certs, self._say), self._say, opts.max_queue_size,
             opts.flush_at, opts.request_timeout_ms / 1000, context, resource, self._notify, opts.max_queue_bytes, opts.max_batch_size,
         )
-        self._heartbeats = opts.heartbeats if opts.heartbeats is not None else opts.environment.lower() not in DEVELOPMENT
+        # "all" is off in development like the default: only an explicit True checks in from a laptop.
+        self._heartbeats = opts.heartbeats is True or (opts.heartbeats is not False and opts.environment.lower() not in DEVELOPMENT)
         self._targets = opts.trace_propagation_targets
         initial = opts.initial_scope or {}
         self._root.user_id = valid_id(initial.get("user_id"))
@@ -434,13 +435,17 @@ class Client:
                 wake.clear()
                 if self._closed or os.getpid() != self._pid:
                     return
-                now = time.monotonic()
-                if d.pending() or (d.reports and now >= self._next_report):
-                    self._next_report = now + 60
-                    d.drain(now + self.options.shutdown_timeout_ms / 1000)
+                self._send_due()
             except Exception as error:
                 self._say("warn", "sender", f"the sender hit an internal error and keeps going: {error!r}")
                 time.sleep(1)
+
+    def _send_due(self) -> None:
+        d = self._dispatcher
+        now = time.monotonic()
+        if d.pending() or (d.reports and now >= self._next_report):
+            self._next_report = now + 60
+            d.drain(now + self.options.shutdown_timeout_ms / 1000)
 
     def _load_config(self) -> None:
         self._config_expires = time.monotonic() + 300
@@ -948,7 +953,11 @@ class Client:
         given = opts.get("timestamp")
         if given is not None:
             try:
-                at = given if isinstance(given, datetime.datetime) else datetime.datetime.fromisoformat(given.replace("Z", "+00:00"))
+                if isinstance(given, datetime.datetime):
+                    at = given
+                else:
+                    # Python 3.10 reads a fraction of exactly 3 or 6 digits, and no Z.
+                    at = datetime.datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*", lambda m: m.group(1).ljust(7, "0"), given).replace("Z", "+00:00"))
                 at = at.astimezone(datetime.timezone.utc) if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)
                 return at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
             except (ValueError, TypeError, AttributeError, OverflowError):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import email.utils
 import json
 import re
@@ -10,10 +11,11 @@ import pytest
 from spec_runner import FIXTURES, MANIFEST, load
 
 from tasalio import _redact
-from tasalio._client import BOTS, LONG_ATTRIBUTES, MAX_ATTRIBUTES, MAX_BODY_BYTES
+from tasalio._client import BOTS, LONG_ATTRIBUTES, MAX_ATTRIBUTES, MAX_BODY_BYTES, _Scrubber
 from tasalio._normalize import FILTERED, Normalizer, fnv1a, parse_traits, reduce_path, reduce_url, request_headers
 from tasalio._options import parse
 from tasalio._redact import Scrubber
+from tasalio._scope import Scope
 from tasalio._transport import decide, hold_categories
 
 CONTRACTS = FIXTURES.parent / "contracts"
@@ -57,6 +59,7 @@ def test_response(case: dict[str, Any]) -> None:
     assert decision.network == (case.get("wait") == "network")
     if "wait" in case and not decision.network:
         assert decision.wait == (0 if case["wait"] == "escalating" else case["wait"])
+        assert decision.local == (case["action"] == "retry" and "Retry-After" not in headers)
     if "categories" in case:
         assert hold_categories(ENDPOINT_CATEGORIES[endpoint], decision.categories) == case["categories"]
     assert decision.billing == bool(case.get("billing"))
@@ -84,6 +87,12 @@ def test_traits(case: dict[str, Any]) -> None:
 def test_privacy(case: dict[str, Any]) -> None:
     keys = [re.compile(m.group(1), re.I) if (m := re.fullmatch("/(.*)/i", k)) else k for k in case.get("redactedKeys", [])]
     scrub = Scrubber(keys, case.get("redactValues", []))
+    if "framework" in case:
+        # The Django adapter hands the scope sensitive_post_parameters' names for the request that is running.
+        assert case["framework"]["name"] == "django"
+        scope = Scope(None)  # type: ignore[arg-type]
+        scope.key_resolver = lambda: case["framework"]["list"]
+        scrub = _Scrubber(contextvars.ContextVar("scope", default=scope), keys, case.get("redactValues", []))
     if case["kind"] == "headers":
         sent = request_headers({k.lower(): v for k, v in case["in"].items()}, case["sendDefaultPii"], scrub)
         assert sent == {k.lower(): v for k, v in case["out"].items()}

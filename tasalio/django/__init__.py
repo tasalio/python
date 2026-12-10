@@ -90,8 +90,8 @@ def _user_id(request: Any) -> object:
 
 
 def _sensitive(request: Any) -> Collection[str]:
-    """The POST parameter names sensitive_post_parameters gave the view that is running, as exact names the way Django
-    reads them. "__ALL__" is every parameter of a form already parsed: the SDK never reads a body to learn its names."""
+    """The POST parameter names sensitive_post_parameters gave the view that is running, entries of the key list for its
+    request. "__ALL__" is every parameter of a form already parsed: the SDK never reads a body to learn its names."""
     found = vars(request)
     names: Collection[str] = found.get("sensitive_post_parameters") or ()
     if names == "__ALL__":

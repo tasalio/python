@@ -88,12 +88,16 @@ class Decision:
     categories: list[str] = field(default_factory=list)
     billing: bool = False
     network: bool = False
+    local: bool = False
 
 
 def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = False, now: float | None = None) -> Decision:
     """responses.json as a function: what to do with one answer from ingest."""
     if status == 0:
-        return Decision("retry", code="network")
+        return Decision("retry", code="network", local=True)
+    if 300 <= status < 400:
+        # Whatever its body: most servers send a redirect with an HTML page.
+        return Decision("shutdown", code="redirect")
     if "text/html" in (_header(headers, "content-type") or "").lower():
         # Ingest never answers HTML: this is a captive portal or a proxy, whatever status it chose.
         return Decision("retry", NETWORK_HOLD, "html", network=True)
@@ -102,8 +106,6 @@ def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = Fals
     retry_after = min(parse_retry_after(_header(headers, "retry-after"), now), MAX_HOLD)
     if 200 <= status < 300:
         return Decision("drop", code="ok")
-    if 300 <= status < 400:
-        return Decision("shutdown", code="redirect")
     if status == 400:
         return Decision("degrade" if "gzip" in code.lower() else "drop", code=code)
     if status in (401, 403):
@@ -120,7 +122,10 @@ def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = Fals
         return Decision("hold", wait if billing else min(wait, MAX_HOLD), code, named, billing)
     if 400 <= status < 500 and (otlp or status != 408):
         return Decision("drop", code=code)
-    return Decision("retry", retry_after if retry_after > 0 else (10.0 if status == 503 else 0.0), code)
+    if retry_after > 0:
+        return Decision("retry", retry_after, code)
+    # Ingest's own 503 asks for ten seconds; a proxy's 408 or 503 gets the same floor, which only an explicit flush lifts.
+    return Decision("retry", 10.0 if status in (408, 503) else 0.0, code, local=True)
 
 
 def hold_categories(endpoint: tuple[str, ...], named: list[str]) -> list[str]:
@@ -414,7 +419,7 @@ class Dispatcher:
             self.pings.clear()
 
     def held(self, stream: Stream) -> bool:
-        now = time.monotonic()
+        now = self.now()
         return any(self.until.get(c, 0.0) > now for c in stream.categories)
 
     def drain(self, deadline: float, asked: bool = False) -> bool:
@@ -434,10 +439,10 @@ class Dispatcher:
             with self.lock:
                 owed = {id(e): e for q in self.queues.values() for e in q}
             # Errors first, so a crash is reported before anything else spends the budget; check-ins before the bulk.
-            reported = self._drain_stream(ERRORS, owed, deadline)
+            reported = self._drain_stream(ERRORS, owed, deadline, asked)
             pinged = self._drain_pings(deadline)
             for stream in (EVENTS, LOGS, SPANS):
-                reported |= self._drain_stream(stream, owed, deadline)
+                reported |= self._drain_stream(stream, owed, deadline, asked)
             if self.reports and not reported and not self.stopped and not self.held(EVENTS):
                 self._send_report(deadline)
             return pinged and not self.stopped and all(e.state == ACCEPTED for e in owed.values())
@@ -497,14 +502,15 @@ class Dispatcher:
         finally:
             sending.reset(token)
 
-    def _drain_stream(self, stream: Stream, owed: dict[int, Entry], deadline: float) -> bool:
+    def _drain_stream(self, stream: Stream, owed: dict[int, Entry], deadline: float, asked: bool) -> bool:
         limit = stream.max_items
         reported = False
         while not self.stopped and time.monotonic() < deadline:
             if self.held(stream):
-                wait = max(self.until.get(c, 0.0) for c in stream.categories) - time.monotonic()
-                if stream in self.retrying and wait < deadline - time.monotonic():
-                    time.sleep(max(0.0, wait))
+                wait = max(self.until.get(c, 0.0) for c in stream.categories) - self.now()
+                # A flush the app waits on tries again within its budget; the sender comes back on its own.
+                if asked and stream in self.retrying and wait < deadline - time.monotonic():
+                    self.sleep(max(0.0, wait))
                     continue
                 break
             chunk = self._take(stream, owed, min(limit, self.batch.get(stream, self.max_batch)))
@@ -553,7 +559,7 @@ class Dispatcher:
         body, taken = self._build(stream, chunk)
         use_gzip = self.gzip
         while True:
-            status, headers, raw = self._send(stream.path, body, use_gzip, deadline)
+            status, headers, raw, cut = self._send(stream.path, body, use_gzip, deadline)
             answer = _json(raw)
             decision = decide(status, answer, headers, stream.otlp)
             action = decision.action
@@ -565,7 +571,7 @@ class Dispatcher:
             self.backoff.difference_update(stream.categories)
             if decision.network:
                 # Not ingest's answer: nothing was stored, and none of the retry budget is spent on a portal or a proxy.
-                until = time.monotonic() + decision.wait
+                until = self.now() + decision.wait
                 for category in stream.categories:
                     self.until[category] = max(self.until.get(category, 0.0), until)
                 self.say("warn", "not_ingest", f"{stream.path} was answered by something that is not ingest ({status} {decision.code}), "
@@ -588,7 +594,7 @@ class Dispatcher:
                 self._finish(chunk, FAILED, "invalid")
                 return "done"
             if action == "shutdown":
-                if stream.otlp:
+                if stream.otlp and decision.code != "redirect":
                     self.off.add(stream)
                     self.say("error", f"otlp:{stream.path}",
                              f"ingest refused {stream.path} ({decision.code}); it needs the project's secret key (tsl_sk_). Not sent again")
@@ -620,8 +626,8 @@ class Dispatcher:
                     self.say("debug", f"hold:{stream.path}", f"rate limited on {stream.path} ({decision.code}); holding {', '.join(held)}")
                 self._put_back(stream, chunk)
                 return "hold"
-            if status == 0:
-                # A timeout or a reset: a batch half the size has a better chance on a slow link.
+            if cut:
+                # A batch half the size has a better chance on a slow link; a refused connection says nothing of its speed.
                 self.batch[stream] = max(1, len(chunk) // 2)
             attempts = 0
             for entry in chunk:
@@ -632,10 +638,11 @@ class Dispatcher:
                 self._finish(chunk, FAILED, "send_error")
                 self._succeeded(stream)
                 return "done"
-            # A proxy's 408 waits like ingest's 503, which asks for ten seconds.
-            self._hold(list(stream.categories), max(decision.wait, self._schedule(stream.categories[0]), 10.0 if status == 408 else 0.0))
-            self.retrying.add(stream)
-            if decision.wait <= 0:
+            self._hold(list(stream.categories), max(decision.wait, self._schedule(stream.categories[0])))
+            if status:
+                # An answer came back quickly, so a retry within the flush's budget is worth it; no answer is left to the sender.
+                self.retrying.add(stream)
+            if decision.local:
                 self.backoff.update(stream.categories)
             self.say("debug", f"retry:{stream.path}", f"{stream.path} failed ({decision.code}); retrying later")
             self._put_back(stream, chunk)
@@ -647,7 +654,7 @@ class Dispatcher:
         return float(max(0.5, raw + (random.random() - 0.5) * raw))
 
     def _hold(self, categories: list[str], seconds: float) -> None:
-        until = time.monotonic() + min(seconds, MONTHLY_HOLD)
+        until = self.now() + min(seconds, MONTHLY_HOLD)
         for category in categories:
             self.strikes[category] = self.strikes.get(category, 0) + 1
             self.until[category] = max(self.until.get(category, 0.0), until)
@@ -713,11 +720,12 @@ class Dispatcher:
 
     def _send_report(self, deadline: float) -> None:
         body, taken = self._build(EVENTS, [])
-        status, _, _ = self._send(EVENTS.path, body, self.gzip, deadline)
+        status, _, _, _ = self._send(EVENTS.path, body, self.gzip, deadline)
         if 200 <= status < 300:
             self._commit(taken)
 
-    def _send(self, path: str, body: bytes, use_gzip: bool, deadline: float) -> tuple[int, Mapping[str, str], bytes]:
+    def _send(self, path: str, body: bytes, use_gzip: bool, deadline: float) -> tuple[int, Mapping[str, str], bytes, bool]:
+        """The answer, and whether the link cut the request short: no answer, a timeout or a reset."""
         limit = min(time.monotonic() + self.request_timeout, deadline)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}", "User-Agent": USER_AGENT}
         self.measure("requests", 1)
@@ -731,10 +739,10 @@ class Dispatcher:
         try:
             status, response_headers, raw = self.transport("POST", self.host + path, body, headers, timeout)
             self.say("debug", f"status:{path}:{status}", f"{path} answered {status}")
-            return int(status), response_headers or {}, raw or b""
+            return int(status), response_headers or {}, raw or b"", int(status) == 0
         except Exception as error:
             self.say("debug", f"network:{path}", f"{path} failed: {error!r}")
-            return 0, {}, b""
+            return 0, {}, b"", isinstance(error, (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
         finally:
             sending.reset(token)
 

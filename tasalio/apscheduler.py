@@ -7,8 +7,8 @@ A job reports to a heartbeat when its function names one:
 
 Each run sends a start, carrying the job's cron or interval trigger as the heartbeat's schedule, which creates the
 heartbeat or keeps it up to date, then ok, or fail with the error's type and message; the error is captured with
-mechanism "job". setup(scheduler, all_jobs=True) gives every job with a cron or interval trigger a heartbeat, named after
-the job.
+mechanism "job". With heartbeats="all" in the client's options every job with a cron or interval trigger checks in too,
+named after the job. A job that runs more often than once a minute never checks in.
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def heartbeat(name: str) -> Callable[[F], F]:
     return mark
 
 
-def setup(scheduler: Any, client: Client | None = None, all_jobs: bool = False) -> None:
+def setup(scheduler: Any, client: Client | None = None) -> None:
     from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED
 
     if scheduler in _hooked:
@@ -59,14 +59,16 @@ def setup(scheduler: Any, client: Client | None = None, all_jobs: bool = False) 
         if job is None:
             return None
         named = getattr(job.func, MARK, None)
-        target = named if isinstance(named, str) and named else handle(job.name) if all_jobs else None
+        target = named if isinstance(named, str) and named else handle(job.name) if c.options.heartbeats == "all" else None
         if not target:
             return None
         monitor, often = _monitor(job.trigger)
-        if often and job.id not in warned:
-            warned.add(job.id)
-            c._say("warn", f"heartbeat:{job.id}", f"job {job.name!r} runs more often than once a minute, which no heartbeat follows; "
-                                                  "its schedule is not sent")
+        if often:
+            if job.id not in warned:
+                warned.add(job.id)
+                c._say("warn", f"heartbeat:{job.id}", f"job {job.name!r} runs more often than once a minute, which no heartbeat follows; "
+                                                      "it does not check in")
+            return None
         if monitor is None and target is not named:
             return None
         return target, {"name": job.name, **monitor} if monitor else None

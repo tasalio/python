@@ -63,7 +63,7 @@ class Options:
     log_level: str = "info"
     max_logs_per_second: int = 1000
     max_errors_per_minute: int = 100
-    heartbeats: bool | None = None
+    heartbeats: bool | str | None = None
     ignore_errors: list[Any] = dataclasses.field(default_factory=list)
     before_send: Callable[[dict[str, Any]], Any] | None = None
     before_track: Callable[[dict[str, Any]], Any] | None = None
@@ -142,6 +142,8 @@ def _pull_request_head(environ: Mapping[str, str]) -> str:
 
 def _from_env(name: str, value: str) -> Any:
     default = FIELDS[name].default
+    if name == "heartbeats" and value.lower() == "all":
+        return "all"
     if isinstance(default, bool) or name == "heartbeats":
         return value.lower() not in ("0", "false", "no", "off")
     if name in RATES or isinstance(default, int):
@@ -164,7 +166,7 @@ def _check(name: str, value: Any) -> Any:
     if name == "initial_scope":
         return dict(value) if isinstance(value, Mapping) else _BAD
     if name == "heartbeats":
-        return value if value is None or isinstance(value, bool) else _BAD
+        return value if value is None or isinstance(value, bool) or value == "all" else _BAD
     if name == "log_level":
         value = "warn" if value == "warning" else value
         return value if value in LOG_LEVELS else _BAD

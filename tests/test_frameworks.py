@@ -159,7 +159,8 @@ def django_views() -> list[Any]:
     def pin(request: Any) -> HttpResponse:
         tasalio.set_tag("maiden_name", "Okafor")
         tasalio.add_breadcrumb({"message": "pin form", "data": {"maiden_name": "Okafor"}})
-        tasalio.track("pin set", {"pin_code": "1234", "maiden_name": "Okafor", "plan": "pro", "form": {"maiden_name": "Okafor"}})
+        tasalio.track("pin set", {"pin_code": "1234", "maiden_name": "Okafor", "plan": "pro", "form": {"maiden_name": "Okafor"},
+                                  "mothersMaidenName": "Okafor", "maiden": "Okafor"})
         tasalio.logger.info("pin set", {"maiden_name": "Okafor"})
         with tasalio.start_span("check pin", attributes={"maiden_name": "Okafor"}):
             tasalio.capture_message("pin kept", {"context": {"maiden_name": "Okafor"}})
@@ -571,7 +572,8 @@ def test_django_sensitive_post_parameters_are_redacted_keys_for_that_request() -
     spans = django_spans()
     r = django_recorder
     events = {e["name"]: e["payload"] for e in r.items("/v1/batch") if "payload" in e}
-    assert events["pin set"] == {"pin_code": "[Filtered]", "maiden_name": "[Filtered]", "plan": "pro", "form": {"maiden_name": "[Filtered]"}}
+    assert events["pin set"] == {"pin_code": "[Filtered]", "maiden_name": "[Filtered]", "plan": "pro", "form": {"maiden_name": "[Filtered]"},
+                                 "mothersMaidenName": "[Filtered]", "maiden": "Okafor"}
     assert events["plain form"] == {"maiden_name": "Okafor"}
     assert events["form opened"] == {"nickname": "Dee"} and events["form sent"] == {"nickname": "[Filtered]", "plan": "pro"}
     [error] = django_errors("pin kept")
@@ -1040,7 +1042,7 @@ def check_ins(recorder: Recorder) -> list[Any]:
     return [r["body"] for r in recorder.requests if r["path"] == "/v1/check-ins"]
 
 
-def beat_run(all_jobs: bool) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
+def beat_run(heartbeats: bool | str) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
     """Every entry of a beat schedule published once, as beat does it: the recorder, and the start and finish of each handle."""
     celery = pytest.importorskip("celery")
     from celery import beat, signals
@@ -1049,9 +1051,9 @@ def beat_run(all_jobs: bool) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
     import tasalio.celery
 
     # Task names of their own: Celery shares every task made with @app.task among the apps of a process.
-    sync_name, fail_name = f"beat.sync.{all_jobs}", f"beat.fail.{all_jobs}"
+    sync_name, fail_name = f"beat.sync.{heartbeats}", f"beat.fail.{heartbeats}"
     recorder = Recorder()
-    c = client(recorder, heartbeats=True)
+    c = client(recorder, heartbeats=heartbeats)
     app = celery.Celery("beating", broker="memory://", backend="cache+memory://")
     app.conf.update(task_always_eager=True, timezone="Europe/Paris", beat_schedule={
         "Nightly sync": {"task": sync_name, "schedule": crontab(minute=0, hour=3), "options": {"headers": {"tasalio_heartbeat": "nightly"}}},
@@ -1063,7 +1065,7 @@ def beat_run(all_jobs: bool) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
         "every minute": {"task": sync_name, "schedule": 60},
         "tick": {"task": sync_name, "schedule": 10.0},
     })
-    tasalio.celery.setup(c, all_jobs=all_jobs)
+    tasalio.celery.setup(c)
 
     @app.task(name=sync_name)
     def sync() -> str:
@@ -1087,14 +1089,13 @@ TOKEN = "0123456789abcdef0123456789abcdef"
 NAMED = {
     "nightly": {"name": "Nightly sync", "schedule": "0 3 * * *", "timezone": "Europe/Paris"},
     "billing": {"name": "Billing retry", "interval_seconds": 300},
-    "fast": None,
 }
 
 
 def test_celery_beat_sends_the_schedule_of_each_entry_that_names_a_heartbeat(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="tasalio")
-    recorder, starts, finishes = beat_run(all_jobs=False)
-    assert {handle: p.get("monitor") for handle, p in starts.items()} == NAMED
+    recorder, starts, finishes = beat_run(heartbeats=True)
+    assert {handle: p.get("monitor") for handle, p in starts.items()} == NAMED and set(finishes) == set(starts)
     assert all(finishes[handle]["runId"] == start["runId"] and finishes[handle]["durationMs"] >= 0 for handle, start in starts.items())
     assert all("monitor" not in p for p in finishes.values())
     assert (finishes["billing"]["status"], finishes["billing"]["output"], finishes["nightly"]["status"]) == ("fail", "ValueError: card declined", "ok")
@@ -1105,7 +1106,7 @@ def test_celery_beat_sends_the_schedule_of_each_entry_that_names_a_heartbeat(cap
 
 def test_celery_beat_checks_in_every_entry_when_asked(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="tasalio")
-    _, starts, finishes = beat_run(all_jobs=True)
+    _, starts, finishes = beat_run(heartbeats="all")
     assert {handle: p.get("monitor") for handle, p in starts.items()} == {
         **NAMED,
         "reports-weekdays": {"name": "reports/weekdays", "schedule": "*/15 9,10,11,12,13,14,15,16,17 * * 1,2,3,4,5", "timezone": "Europe/Paris"},
@@ -1198,7 +1199,7 @@ def aps_job(name: str) -> None:
 aps_ran: list[str] = []
 
 
-def aps_run(all_jobs: bool) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
+def aps_run(heartbeats: bool | str) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
     """One run of each job of a scheduler: the recorder, and the start and finish of each handle."""
     pytest.importorskip("apscheduler")
     from apscheduler.schedulers.background import BackgroundScheduler
@@ -1206,10 +1207,10 @@ def aps_run(all_jobs: bool) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
     import tasalio.apscheduler
 
     recorder = Recorder()
-    c = client(recorder, heartbeats=True)
+    c = client(recorder, heartbeats=heartbeats)
     scheduler = BackgroundScheduler(timezone="Europe/Paris")
-    tasalio.apscheduler.setup(scheduler, c, all_jobs=all_jobs)
-    tasalio.apscheduler.setup(scheduler, c, all_jobs=all_jobs)
+    tasalio.apscheduler.setup(scheduler, c)
+    tasalio.apscheduler.setup(scheduler, c)
     nightly = tasalio.apscheduler.heartbeat("nightly")(lambda: aps_job("Nightly sync"))
     billing = tasalio.apscheduler.heartbeat("billing")(lambda: aps_job("Billing retry"))
     fast = tasalio.apscheduler.heartbeat("fast")(lambda: aps_job("fast"))
@@ -1241,14 +1242,13 @@ def aps_run(all_jobs: bool) -> tuple[Recorder, dict[str, Any], dict[str, Any]]:
 APS_NAMED = {
     "nightly": {"name": "Nightly sync", "schedule": "0 3 * * *", "timezone": "Europe/Paris"},
     "billing": {"name": "Billing retry", "interval_seconds": 300},
-    "fast": None,
 }
 
 
 def test_apscheduler_sends_the_schedule_of_each_job_that_names_a_heartbeat(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="tasalio")
-    recorder, starts, finishes = aps_run(all_jobs=False)
-    assert {handle: p.get("monitor") for handle, p in starts.items()} == APS_NAMED
+    recorder, starts, finishes = aps_run(heartbeats=True)
+    assert {handle: p.get("monitor") for handle, p in starts.items()} == APS_NAMED and set(finishes) == set(starts)
     assert all(finishes[handle]["runId"] == start["runId"] for handle, start in starts.items())
     assert finishes["nightly"]["durationMs"] >= 40
     order = [(p["handle"], p["status"]) for p in check_ins(recorder)]
@@ -1263,7 +1263,7 @@ def test_apscheduler_sends_the_schedule_of_each_job_that_names_a_heartbeat(caplo
 
 def test_apscheduler_checks_in_every_job_when_asked(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="tasalio")
-    _, starts, finishes = aps_run(all_jobs=True)
+    _, starts, finishes = aps_run(heartbeats="all")
     assert {handle: p.get("monitor") for handle, p in starts.items()} == {
         **APS_NAMED,
         "reports-weekdays": {"name": "reports/weekdays", "schedule": "*/15 9,10,11,12,13,14,15,16,17 * * 1,2,3,4,5", "timezone": "Europe/Paris"},

@@ -6,8 +6,8 @@ CONSUMER span. A failed task is captured with mechanism "job", unless the task l
 
 A beat entry reports to a heartbeat when its options name one, by handle or by token:
 {"options": {"headers": {"tasalio_heartbeat": "nightly-sync"}}}. Beat sends the entry's schedule with each start, which
-creates the heartbeat or keeps it up to date. setup(all_jobs=True) gives every entry of beat_schedule a heartbeat,
-named after the entry.
+creates the heartbeat or keeps it up to date. With heartbeats="all" in the client's options every entry of beat_schedule
+checks in too, named after the entry. An entry that runs more often than once a minute never checks in.
 """
 from __future__ import annotations
 
@@ -25,14 +25,13 @@ CARRIED = ("tasalio_trace", "tasalio_baggage", "tasalio_user")
 CRON_FIELDS = ("minute", "hour", "day_of_month", "month_of_year", "day_of_week")
 _units: dict[str, tuple[Unit, str | None, float]] = {}
 _client: Client | None = None
-_all_jobs = False
 
 
-def setup(client: Client | None = None, all_jobs: bool = False) -> None:
+def setup(client: Client | None = None) -> None:
     from celery import signals
 
-    global _client, _all_jobs
-    _client, _all_jobs = client, all_jobs
+    global _client
+    _client = client
     signals.before_task_publish.connect(_publish, weak=False, dispatch_uid="tasalio")
     signals.task_prerun.connect(_prerun, weak=False, dispatch_uid="tasalio")
     signals.task_failure.connect(_failure, weak=False, dispatch_uid="tasalio")
@@ -119,7 +118,7 @@ def _shutdown(**extra: Any) -> None:
 
 
 def _beat(sender: Any = None, **extra: Any) -> None:
-    """When beat starts: each entry that names a heartbeat, or with all_jobs every entry, sends its schedule with its starts."""
+    """When beat starts: each entry that names a heartbeat, or with heartbeats="all" every entry, sends its schedule with its starts."""
     try:
         client, app, entries = _get(), sender.app, sender.scheduler.schedule
         names = list(app.conf.beat_schedule or ())
@@ -130,11 +129,12 @@ def _beat(sender: Any = None, **extra: Any) -> None:
             entry = entries[name]
             named = (entry.options.get("headers") or {}).get("tasalio_heartbeat")
             monitor = _monitor(entry.schedule, str(app.timezone))
-            if monitor is None or not (named or _all_jobs):
+            if monitor is None or not (named or client.options.heartbeats == "all"):
                 continue
             if monitor.get("interval_seconds", MINUTE) < MINUTE:
+                (entry.options.get("headers") or {}).pop("tasalio_heartbeat", None)
                 client._say("warn", f"heartbeat:{name}", f"beat entry {name!r} runs more often than once a minute, which no heartbeat follows; "
-                                                         "its schedule is not sent")
+                                                         "it does not check in")
                 continue
             headers = entry.options.setdefault("headers", {})
             headers.setdefault("tasalio_heartbeat", handle(name))

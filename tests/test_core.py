@@ -427,25 +427,50 @@ def test_the_queue_is_capped_by_bytes_spans_first_then_logs_then_events_and_an_e
     assert [e["name"] for e in recorder.items("/v1/batch")] == ["event"] * sizes["/v1/batch"]
 
 
-def test_the_batch_halves_after_a_timeout_and_returns_after_an_acceptance() -> None:
+def test_the_batch_halves_after_a_timeout_or_a_reset_and_returns_after_an_acceptance() -> None:
     sizes: list[int] = []
-    down = [True, True, False, False]
+    failures: list[Exception] = [ConnectionRefusedError("refused"), OSError("no route"), TimeoutError("slow link"), ConnectionResetError("reset")]
 
     def transport(method: str, url: str, body: bytes, headers: Any, timeout: float) -> tuple[int, dict[str, str], bytes]:
         if "/v1/batch" not in url:
             return 200, {}, b"{}"
         sizes.append(len(json.loads(gzip.decompress(body) if headers.get("Content-Encoding") else body)["batch"]))
-        if down and down.pop(0):
-            raise TimeoutError("slow link")
+        if failures:
+            raise failures.pop(0)
         return 202, {}, b"{}"
 
     c = tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=transport, default_integrations=False,
                        max_batch_size=40, flush_at=1_000_000, flush_interval_ms=3_600_000)
     for _ in range(100):
         c.track("e")
-    assert not c.flush(50) and not c.flush(50)
+    assert not any([c.flush(50), c.flush(50), c.flush(50), c.flush(50)])
     assert c.flush(500)
-    assert sizes == [40, 20, 10, 40, 40, 10]
+    assert sizes == [40, 40, 40, 20, 10, 40, 40, 10]
+    c.close(100)
+
+
+@pytest.mark.parametrize("status", [408, 503])
+def test_a_408_or_a_bare_503_waits_ten_seconds_which_only_an_explicit_flush_lifts(status: int) -> None:
+    answers = [(status, {}), (503, {"Retry-After": "30"})]
+    sent: list[float] = []
+
+    def transport(method: str, url: str, body: bytes, headers: Any, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if "/v1/batch" not in url:
+            return 200, {}, b"{}"
+        sent.append(time.monotonic())
+        found, extra = answers.pop(0) if answers else (202, {})
+        return found, extra, b"{}"
+
+    c = tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=transport, default_integrations=False,
+                       flush_at=1_000_000, flush_interval_ms=3_600_000)
+    c.track("e")
+    assert not c.flush(100)
+    d = c._dispatcher
+    assert 9 < d.until["event"] - time.monotonic() <= 10
+    c._send_due()
+    assert len(sent) == 1, "the sender waits out the floor"
+    assert not c.flush(100) and len(sent) == 2, "an explicit flush tries again at once"
+    assert not c.flush(100) and len(sent) == 2, "a wait the server set holds through a flush"
     c.close(100)
 
 
@@ -569,6 +594,18 @@ def test_a_timestamp_from_the_caller_is_sent_as_given() -> None:
     assert [e["timestamp"] for e in recorder.items("/v1/batch")] == ["2026-12-01T09:00:00.000Z", "2026-12-01T09:00:00.123Z"]
     assert recorder.items("/v1/errors")[0]["timestamp"] == "2026-12-01T09:00:00.500Z"
     assert len(recorder.items("/v1/batch")[1]["event_id"]) == 36
+
+
+def test_heartbeats_takes_all_from_code_or_the_environment_and_all_is_off_in_development() -> None:
+    from tasalio._options import parse
+
+    assert [parse({}, {"TASALIO_HEARTBEATS": v})[0].heartbeats for v in ("all", "ALL", "1", "0")] == ["all", "all", True, False]
+    options, _, problems = parse({"heartbeats": "every"})
+    assert options.heartbeats is None and problems
+    on = {"key": "tsl_sk_test", "host": "https://ingest.test", "default_integrations": False, "transport": Recorder()}
+    assert tasalio.Client(heartbeats="all", **on)._heartbeats
+    assert not tasalio.Client(heartbeats="all", environment="development", **on)._heartbeats
+    assert tasalio.Client(heartbeats=True, environment="development", **on)._heartbeats
 
 
 def test_start_heartbeat_is_one_per_handle_and_a_run_left_open_fails_at_close() -> None:

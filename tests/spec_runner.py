@@ -22,6 +22,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import tasalio
 from tasalio.asgi import TasalioMiddleware as AsgiMiddleware
 from tasalio.wsgi import TasalioMiddleware as WsgiMiddleware
@@ -156,6 +158,8 @@ def hostile(kind: str) -> Any:
         return {}
     if kind == "list_of_null":
         return [None]
+    if kind == "framework_proxy":
+        return pytest.importorskip("flask").request
     raise ValueError(kind)
 
 
@@ -252,7 +256,7 @@ class Run:
         self.scripts: dict[str, Script] = {}
         self.closing: dict[str, Any] = {}
         self.ordered = heartbeats
-        self.clock = [0.0] if heartbeats else None
+        self.clock = [0.0] if heartbeats or '"advance"' in json.dumps(case) else None
         self.child = sink is not None
         self.undo: list[Any] = []
         self.heartbeat: Any = None
@@ -297,7 +301,7 @@ class Run:
             "key": key, "host": "https://ingest.test", "transport": script, "logger": logger,
             "disabled_integrations": ["logging", "excepthook", "threading", "asyncio", "atexit", "signals"],
         }
-        if self.clock is not None:
+        if self.ordered:
             options["shutdown_timeout_ms"] = 10_000
         if self.child:
             # Only the flush the ending itself causes may send.
@@ -412,6 +416,10 @@ class Run:
             for _ in range(args[0] // 1000):
                 self.clock[0] += 1
                 client._beat()
+                await asyncio.to_thread(client._send_due)
+            return None
+        if do == "scheduledJob":
+            await asyncio.to_thread(self.scheduled_job, client, step["steps"], *args)
             return None
         if do == "query":
             return await self.request(client, {"do": "request", "steps": [{"do": "sql", "args": args, "withinMs": step.get("withinMs")}]}, [{}])
@@ -454,6 +462,34 @@ class Run:
         if method is None:
             return NO_METHOD
         return await asyncio.to_thread(method, *args) if do in ("flush", "close") else method(*args)
+
+    def scheduled_job(self, client: tasalio.Client, steps: list[dict[str, Any]], name: str, schedule: Any, named: str | None = None) -> None:
+        """One run of a job of an APScheduler scheduler, to its end."""
+        pytest.importorskip("apscheduler")
+        import datetime
+
+        from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.interval import IntervalTrigger
+
+        import tasalio.apscheduler
+
+        def job() -> Any:
+            return asyncio.run(self.steps(steps))
+
+        done = threading.Event()
+        scheduler = BackgroundScheduler(timezone="UTC")
+        tasalio.apscheduler.setup(scheduler, client)
+        scheduler.add_listener(lambda event: done.set(), EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
+        trigger = IntervalTrigger(seconds=schedule["every"]) if isinstance(schedule, dict) else CronTrigger.from_crontab(schedule, timezone="UTC")
+        fn = tasalio.apscheduler.heartbeat(named)(job) if named else job
+        scheduler.add_job(fn, trigger, name=name, next_run_time=datetime.datetime.now(datetime.timezone.utc), misfire_grace_time=None)
+        scheduler.start()
+        try:
+            assert done.wait(10), f"the job {name!r} did not run"
+        finally:
+            scheduler.shutdown(wait=True)
 
     async def request(self, client: tasalio.Client, step: dict[str, Any], args: list[Any]) -> Any:
         spec = args[0] if args and isinstance(args[0], dict) and args[0] else {"method": "GET", "route": "/", "path": "/"}
@@ -714,6 +750,9 @@ def check(run: Run) -> None:
     for endpoint, count in (expect.get("itemCount") or {}).items():
         actual = sum(1 for r in sent[run.default] if r["endpoint"] == endpoint and r["kind"] == "item")
         assert actual == count, f"{endpoint}: {actual} items, wanted {count}"
+    for endpoint, want in (expect.get("bodies") or {}).items():
+        bodies = [r["body"] for r in run.scripts[run.default].requests if r["path"] == endpoint and records_in(r) > 0]
+        assert bodies and all(match(want, body, memory) for body in bodies), f"{endpoint} bodies: {bodies}"
     if "first" in expect:
         first = next(r["path"] for r in run.scripts[run.default].requests if records_in(r) > 0)
         assert first == expect["first"], f"the first request with a record went to {first}"

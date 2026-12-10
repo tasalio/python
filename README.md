@@ -82,9 +82,9 @@ The app inits the SDK, puts its middleware first, and gives each request a scope
 named by the URL pattern (`GET /users/<int:pk>/`). Errors and spans carry `request.user.pk` once the
 request has loaded the user (the SDK never loads it itself, so it adds no query, in async views
 too), a login is linked to the visitor's device, and ORM queries become spans with their literals
-masked. The names a view gives `sensitive_post_parameters` are filtered from whatever is recorded
-during its request. Streaming responses end their span when the stream closes.
-`python manage.py tasalio_test` checks the setup.
+masked. The names a view gives `sensitive_post_parameters` join the sensitive keys for its request,
+matched as words like the rest, so `maiden_name` also filters `mothersMaidenName`. Streaming
+responses end their span when the stream closes. `python manage.py tasalio_test` checks the setup.
 
 ## FastAPI and Starlette
 
@@ -145,9 +145,9 @@ exception in `throws`. A worker sends what it queued after each task.
 
 A beat entry with a `tasalio_heartbeat` header, a handle or a ping token, checks in start, then ok
 or fail. Beat sends the entry's crontab (with the app's timezone) or interval along, which creates
-the heartbeat and keeps its schedule up to date. `tasalio.celery.setup(all_jobs=True)` gives every
-beat entry a heartbeat named after the entry. An entry that runs more often than once a minute gets
-no schedule, and a warning.
+the heartbeat and keeps its schedule up to date. With `heartbeats="all"` (`TASALIO_HEARTBEATS=all`)
+every beat entry checks in, named after the entry. An entry that runs more often than once a minute
+never checks in, with a warning.
 
 ## RQ
 
@@ -175,7 +175,8 @@ def nightly_sync(): ...
 
 A job whose function is marked checks in start, then ok, or fail with the error, which is also
 reported with mechanism `job`. Its cron or interval trigger is sent as the heartbeat's schedule.
-`setup(scheduler, all_jobs=True)` gives every cron or interval job a heartbeat named after the job.
+With `heartbeats="all"` (`TASALIO_HEARTBEATS=all`) every cron or interval job checks in, named after
+the job. A job that runs more often than once a minute never checks in, with a warning.
 
 ## Logs
 
@@ -225,7 +226,8 @@ that runs for good; `beat.tick()` sends one now.
 Check-ins never raise and never make the job wait: they are queued in order, retried up to three
 times, and sent in the background and at `flush`, `close` and exit. A run still open at `close` or a
 signal is failed. In a `development`, `local` or `test` environment heartbeats are off unless
-`heartbeats=True`. A handle of 32 hex characters is taken as a heartbeat's ping token.
+`heartbeats=True`; `heartbeats="all"` is off there too. A handle of 32 hex characters is taken as a
+heartbeat's ping token.
 
 ## OpenTelemetry
 
@@ -341,7 +343,7 @@ fill what the code leaves out. Code wins over the environment.
 | `error_sample_rate`, `event_sample_rate`, `traces_sample_rate` | `1.0` | 0 to 1 |
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
 | `max_queue_size`, `max_queue_bytes` | `10000`, 16 MiB | Records kept while the host is down; the oldest go first. Logs and spans each have their own count and never push out an event or an error |
-| `max_batch_size` | `1000` | Records in one request; halved after a timeout |
+| `max_batch_size` | `1000` | Records in one request; halved after a timeout or a reset |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | |
 | `handle_signals` | `True` | Flush on SIGTERM and SIGINT when nothing else handles them |
 | `server_name` | | Sent as `host.name` and `$server_name`; the machine's host name is never read |
@@ -349,12 +351,12 @@ fill what the code leaves out. Code wins over the environment.
 | `max_logs_per_second` | `1000` | Logs over this rate are dropped and counted; `0` for no limit |
 | `max_errors_per_minute` | `100` | Errors of one kind sent in a minute |
 | `source_context_lines` | `5` | Source lines sent around each frame; `0` for none |
-| `heartbeats` | off in development, else on | |
+| `heartbeats` | off in development, else on | `"all"` also checks in every scheduled job of Celery beat and APScheduler |
 | `ca_certs` | `SSL_CERT_FILE`, then `REQUESTS_CA_BUNDLE` | A CA bundle file or directory for ingest's certificate |
 | `send_default_pii` | `False` | Send every request header, not only accept, accept-language, content-length, content-type, host, referer and user-agent; values of auth, key, token, cookie and similar headers stay `[Filtered]` |
 | `redacted_keys` | | Keys (words or patterns) filtered besides the built-in password, token, cookie and the like |
 | `redact_values` | | Strings filtered wherever they appear |
-| `redact_env_values` | `True` | Filter the values of environment variables whose names are sensitive keys |
+| `redact_env_values` | `True` | Filter the values of environment variables whose names are sensitive keys, never `PWD` or `OLDPWD` |
 | `request_headers` | | Request headers sent with errors besides the default ones |
 | `ignore_errors` | | Exception classes, strings or patterns; matching errors are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (a dict) or return `None` to drop it |
