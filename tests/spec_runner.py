@@ -781,6 +781,10 @@ def execute_apart(case: dict[str, Any]) -> None:
     want = (case.get("expect") or {}).get("exitCode")
     if want is not None:
         code = 128 - done.returncode if done.returncode < 0 else done.returncode
+        if os.name == "nt":
+            # Windows has no 128 + n: the process ends as one without the SDK does on the same signal.
+            raised = f"import signal; signal.raise_signal(signal.{case['steps'][-1]['args'][0]})"
+            want = subprocess.run([sys.executable, "-c", raised], timeout=60, check=False).returncode
         assert code == want, f"exited with {code}, wanted {want}: {done.stderr[-2000:]}"
 
 
@@ -792,7 +796,7 @@ def end_process(case: dict[str, Any], sink: str) -> None:
     asyncio.run(run.steps(steps))
     if ending["do"] == "crash":
         raise Exception(ending["args"][0])
-    os.kill(os.getpid(), getattr(signal, ending["args"][0]))
+    signal.raise_signal(getattr(signal, ending["args"][0]))
     time.sleep(30)
 
 

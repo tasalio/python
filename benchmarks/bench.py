@@ -1,8 +1,8 @@
 """Overhead of the SDK against the budgets of spec section 27.
 
-    python benchmarks/bench.py                   the table for the README's Overhead section
+    python benchmarks/bench.py                   the table for the README's Overhead section; fails when a counter is over its budget
     python benchmarks/bench.py --json out.json   the numbers, for a later run to compare with
-    python benchmarks/bench.py --base out.json   fail when a counter is over its budget or 10% over the base, or a timing is twice the base
+    python benchmarks/bench.py --base out.json   also fails when a counter is 10% over the base, or a timing twice the base
     python benchmarks/bench.py --soak 1800       requests against an ingest that hangs every other sixth of the run
 """
 from __future__ import annotations
@@ -306,7 +306,7 @@ def main() -> None:
                 base = json.load(file)
         elif args.base:
             print("no numbers from the base to compare with", file=sys.stderr)
-        failed = compare(head, base) if args.base else []
+        failed = compare(head, base)
     for line in failed:
         print(f"FAIL {line}", file=sys.stderr)
     sys.exit(1 if failed else 0)

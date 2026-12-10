@@ -518,9 +518,10 @@ def test_source_context_is_bounded_and_redacted(tmp_path: Any) -> None:
     c = client(recorder)
     c.capture_exception(raised("a = 1\nAPI_KEY = 'sk_test_abcdefghij12'\nraise ValueError('x')  # " + "y" * 400 + "\nb = 2\n", tmp_path / "small.py"))
     c.capture_exception(raised("#" * 2_100_000 + "\n\nraise ValueError('x')\n", tmp_path / "large.py"))
-    fifo = tmp_path / "fifo.py"
-    os.mkfifo(fifo)
-    c.capture_exception(raised_from(str(fifo)))
+    # A named pipe would block the read for good; a folder is the other path that is no regular file, and Windows has it too.
+    special = tmp_path / "special.py"
+    os.mkfifo(special) if hasattr(os, "mkfifo") else special.mkdir()
+    c.capture_exception(raised_from(str(special)))
     assert c.flush()
     small, large, pipe = (e["exceptions"][0]["stack"][-1] for e in recorder.items("/v1/errors"))
     assert small["pre_context"] == ["a = 1", "API_KEY = '[Filtered]'"] and small["post_context"] == ["b = 2"]
