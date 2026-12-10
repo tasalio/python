@@ -306,3 +306,10 @@ def test_sync_capture_never_waits_on_the_network() -> None:
         c.capture_message("fast")
     assert time.monotonic() - started < 0.5
     c.close(100)
+
+
+def test_release_is_read_only_from_the_variables_the_spec_lists() -> None:
+    from tasalio._options import parse
+
+    assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "K_REVISION": "api-00042-xyz"})[0].release is None
+    assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "GITHUB_SHA": "abc123"})[0].release == "abc123"
