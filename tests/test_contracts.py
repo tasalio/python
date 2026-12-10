@@ -101,6 +101,12 @@ def test_release(case: dict[str, Any]) -> None:
     assert parse(case.get("options") or {}, case["env"])[0].release == case["release"]
 
 
+def test_kamal_names_the_release_after_the_other_hosts_and_before_ci() -> None:
+    env = {"KAMAL_VERSION": "kamal", "GITHUB_SHA": "ci"}
+    assert parse({}, env)[0].release == "kamal"
+    assert parse({}, {**env, "SOURCE_VERSION": "host"})[0].release == "host"
+
+
 @pytest.mark.parametrize("text", ["a" * 40_000, "token" * 8000, ";" * 40_000 + " token", "SELECT * FROM t WHERE id IN (" + "?," * 8000 + "?)",
                                   "AB12" * 8000, "eyJ" * 12_000, "://" * 12_000, "=" * 40_000, "password" * 5000 + "=" * 100])
 def test_the_value_patterns_stay_linear(text: str) -> None:
