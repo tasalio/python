@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: {python-version: "${{ matrix.python }}", allow-prereleases: true}
-      - run: pip install -e ".[django,fastapi,flask,celery,otel]" pytest pytest-timeout httpx requests loguru opentelemetry-instrumentation-requests
+      - run: pip install -e ".[django,fastapi,flask,celery,rq,apscheduler,otel]" fastapi fakeredis pytest pytest-timeout httpx requests loguru opentelemetry-instrumentation-requests
       - run: pip install uvloop || true
       - run: pytest -q --timeout=60
 
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: {python-version: "3.10"}
-      - run: pip install -e ".[otel]" "django==4.2.*" "flask==2.3.*" "werkzeug==2.3.*" "fastapi==0.100.*" "starlette==0.27.*" "celery==5.3.*" "kombu==5.3.*" "httpx<0.28" pytest pytest-timeout requests loguru opentelemetry-instrumentation-requests
+      - run: pip install -e ".[otel]" "django==4.2.*" "flask==2.3.*" "werkzeug==2.3.*" "fastapi==0.100.*" "starlette==0.27.*" "celery==5.3.*" "kombu==5.3.*" "rq==2.0.*" "apscheduler==3.10.*" fakeredis "httpx<0.28" pytest pytest-timeout requests loguru opentelemetry-instrumentation-requests
       - run: pytest -q --timeout=60
 
   windows:
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: {python-version: "${{ matrix.python }}"}
-      - run: pip install -e ".[django,fastapi,flask,celery]" pytest pytest-timeout httpx requests loguru
+      - run: pip install -e ".[django,fastapi,flask,celery,apscheduler]" fastapi pytest pytest-timeout httpx requests loguru
       - run: pytest -q --timeout=60
 
   gevent:
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: {python-version: "3.12"}
-      - run: pip install -e ".[django,fastapi,flask,celery,otel]" ruff mypy django-stubs celery-types httpx loguru
+      - run: pip install -e ".[django,fastapi,flask,celery,rq,apscheduler,otel]" ruff mypy django-stubs celery-types httpx loguru
       - run: ruff check tasalio tests benchmarks
       - run: mypy
       - run: pip install build && python -m build

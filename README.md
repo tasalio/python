@@ -45,7 +45,7 @@ Errors, events, logs, traces and heartbeats from Python services, sent to [Tasal
 
 ```sh
 pip install tasalio            # the core has no dependencies
-pip install "tasalio[django]"  # or fastapi, flask, celery, otel
+pip install "tasalio[django]"  # or fastapi, flask, celery, rq, apscheduler, otel
 ```
 
 ```python
@@ -80,9 +80,11 @@ TASALIO = {"release": "web@1.4.0"}  # optional; TASALIO_* env vars work too
 
 The app inits the SDK, puts its middleware first, and gives each request a scope and a SERVER span
 named by the URL pattern (`GET /users/<int:pk>/`). Errors and spans carry `request.user.pk` once the
-request has loaded the user (the SDK never loads it itself, so it adds no query), a login is linked to
-the visitor's device, and ORM queries become spans with their literals masked. Streaming responses end
-their span when the stream closes. `python manage.py tasalio_test` checks the setup.
+request has loaded the user (the SDK never loads it itself, so it adds no query, in async views
+too), a login is linked to the visitor's device, and ORM queries become spans with their literals
+masked. The names a view gives `sensitive_post_parameters` are filtered from whatever is recorded
+during its request. Streaming responses end their span when the stream closes.
+`python manage.py tasalio_test` checks the setup.
 
 ## FastAPI and Starlette
 
@@ -115,6 +117,7 @@ application = TasalioMiddleware(application)
 ```
 
 Every request gets its own scope: user, tags and breadcrumbs set in a handler stay with that request.
+Wrapping an app twice still gives a request one scope and one span, and a request body is never read.
 The middleware reads `traceparent` and `baggage` (`tasalio.device_id`, `tasalio.session_id`), then the
 `tsl_did` and `tsl_ses` cookies, so a visitor's device and session from the browser SDK reach your
 server's errors and events. An exception is reported unhandled with mechanism `framework`; a 5xx
@@ -130,16 +133,49 @@ tasalio.celery.setup()
 
 app.conf.beat_schedule = {
     "rebuild-index": {
-        "task": "search.rebuild", "schedule": 3600,
-        "options": {"headers": {"tasalio_heartbeat": "<token>"}},
+        "task": "search.rebuild", "schedule": crontab(minute=0, hour=3),
+        "options": {"headers": {"tasalio_heartbeat": "rebuild-index"}},
     },
 }
 ```
 
 Each task runs in its own scope with a CONSUMER span, continuing the trace, device and user of the
 code that queued it. A failed task is reported with mechanism `job`, unless the task lists the
-exception in `throws`. A beat entry with a `tasalio_heartbeat` header pings start, then ok or fail.
-Each worker child sends what it queued when it exits, `max_tasks_per_child` included.
+exception in `throws`. A worker sends what it queued after each task.
+
+A beat entry with a `tasalio_heartbeat` header, a handle or a ping token, checks in start, then ok
+or fail. Beat sends the entry's crontab (with the app's timezone) or interval along, which creates
+the heartbeat and keeps its schedule up to date. `tasalio.celery.setup(all_jobs=True)` gives every
+beat entry a heartbeat named after the entry. An entry that runs more often than once a minute gets
+no schedule, and a warning.
+
+## RQ
+
+```python
+import tasalio, tasalio.rq
+
+tasalio.init()
+tasalio.rq.setup()  # in the app that enqueues and in the worker
+```
+
+Each job runs in its own scope with a CONSUMER span, continuing the trace, device and user of the
+code that enqueued it. A failed job is reported with mechanism `job`, and the worker sends what it
+queued after each job.
+
+## APScheduler
+
+```python
+import tasalio, tasalio.apscheduler
+
+tasalio.apscheduler.setup(scheduler)
+
+@tasalio.apscheduler.heartbeat("nightly-sync")
+def nightly_sync(): ...
+```
+
+A job whose function is marked checks in start, then ok, or fail with the error, which is also
+reported with mechanism `job`. Its cron or interval trigger is sent as the heartbeat's schedule.
+`setup(scheduler, all_jobs=True)` gives every cron or interval job a heartbeat named after the job.
 
 ## Logs
 
@@ -215,7 +251,7 @@ def handler(event, context): ...
 
 Each call runs in a fresh scope, errors are captured, and everything queued is sent before the handler
 returns (async handlers flush off the event loop). Work that ends with `os._exit` or in a
-`multiprocessing` child or an RQ job: call `tasalio.flush()` at its end.
+`multiprocessing` child: call `tasalio.flush()` at its end.
 
 ## Flush and close
 
@@ -268,19 +304,19 @@ pull request fails when a counter passes its budget or grows 10%, or a timing do
 
 | | | Budget |
 |---|---|---|
-| `track` in the calling thread | 7.9 µs | 10 µs |
+| `track` in the calling thread | 8.2 µs | 10 µs |
 | Allocated by one `track` | 1232 B | 4096 B |
-| `track` while ingest hangs | 14.5 µs |  |
-| `logger.info` in the calling thread | 5.9 µs |  |
-| `capture_exception`, the first of its kind | 27.3 µs | 100 µs |
-| `capture_exception`, deduplicated | 1.2 µs | 5 µs |
+| `track` while ingest hangs | 9.3 µs |  |
+| `logger.info` in the calling thread | 6.1 µs |  |
+| `capture_exception`, the first of its kind | 28.3 µs | 100 µs |
+| `capture_exception`, deduplicated | 1.1 µs | 5 µs |
 | Added to a WSGI request, p50 | 18.7 µs | 20 µs |
-| Added to a WSGI request, p99 | 66.4 µs | 100 µs |
-| Allocated per WSGI request | 2858 B | 8192 B |
-| Added to an ASGI request, p50 | 18.4 µs | 20 µs |
-| Added to an ASGI request, p99 | 62.0 µs | 100 µs |
-| Allocated per ASGI request | 5002 B | 8192 B |
-| CPU per record on the send path (JSON and gzip) | 1.3 µs | 5 µs |
+| Added to a WSGI request, p99 | 87.6 µs | 100 µs |
+| Allocated per WSGI request | 5265 B | 8192 B |
+| Added to an ASGI request, p50 | 18.7 µs | 20 µs |
+| Added to an ASGI request, p99 | 51.5 µs | 100 µs |
+| Allocated per ASGI request | 5010 B | 8192 B |
+| CPU per record on the send path (JSON and gzip) | 1.4 µs | 5 µs |
 | Memory of a queue of 1,000 records of 1 KiB | 1131 KiB | 2048 KiB |
 | Requests to send 1,000 events | 2  |  |
 | Connections opened over 5 flushes | 1  |  |

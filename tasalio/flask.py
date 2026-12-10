@@ -19,6 +19,9 @@ class Tasalio:
     def init_app(self, app: Any) -> None:
         from flask import got_request_exception, request
 
+        if "tasalio" in app.extensions:
+            return
+        app.extensions["tasalio"] = self
         app.wsgi_app = TasalioMiddleware(app.wsgi_app, self._client)
 
         def route() -> None:

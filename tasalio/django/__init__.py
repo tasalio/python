@@ -1,13 +1,14 @@
 """Django: add "tasalio.django" to INSTALLED_APPS. Options come from settings.TASALIO and TASALIO_* env vars.
 
 The app inserts TasalioMiddleware first in MIDDLEWARE, captures what Django reports through
-got_request_exception, puts request.user on errors once something has loaded it, links a login to the visitor's device, and
-traces ORM queries.
+got_request_exception, puts request.user on errors once something has loaded it, links a login to the visitor's device,
+traces ORM queries, and filters the names sensitive_post_parameters gave a view from whatever is recorded during its request.
 """
 from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Collection
 from typing import Any
 
 from .._client import Client, Unit
@@ -70,6 +71,7 @@ def _begin(request: Any) -> Unit | None:
         unit = client._begin_request(headers, request.method or "GET", request.scheme, headers.get("host", ""), request.path)
         unit.scope.user_resolver = lambda: _user_id(request)
         unit.scope.route_resolver = lambda: _route(request)
+        unit.scope.key_resolver = lambda: _sensitive(request)
         return unit
     except Exception:
         return None
@@ -85,6 +87,16 @@ def _user_id(request: Any) -> object:
     if user is None or isinstance(user, LazyObject):
         user = found.get("_cached_user") or found.get("_acached_user")
     return user.pk if getattr(user, "is_authenticated", False) else None
+
+
+def _sensitive(request: Any) -> Collection[str]:
+    """The POST parameter names sensitive_post_parameters gave the view that is running, as exact names the way Django
+    reads them. "__ALL__" is every parameter of a form already parsed: the SDK never reads a body to learn its names."""
+    found = vars(request)
+    names: Collection[str] = found.get("sensitive_post_parameters") or ()
+    if names == "__ALL__":
+        return found.get("_post") or ()
+    return names
 
 
 def _route(request: Any) -> str | None:

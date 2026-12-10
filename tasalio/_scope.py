@@ -5,7 +5,7 @@ import secrets
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 from ._errors import describe
@@ -65,6 +65,8 @@ class Scope:
         self.sampled: bool | None = None
         self.user_resolver: Callable[[], object] | None = None
         self.route_resolver: Callable[[], str | None] | None = None
+        # The key names a framework filters for this unit of work, on top of redacted_keys (section 19.2).
+        self.key_resolver: Callable[[], Collection[str]] | None = None
 
     def _say(self, level: str, cause: str, message: str) -> None:
         self._client._say(level, cause, message)
@@ -78,7 +80,7 @@ class Scope:
             scope.user_id, scope.device_id, scope.session_id = self.user_id, self.device_id, self.session_id
             scope.breadcrumbs = deque(self.breadcrumbs, maxlen=50)
             scope.request, scope.route, scope.user_resolver = self.request, self.route, self.user_resolver
-            scope.route_resolver = self.route_resolver
+            scope.route_resolver, scope.key_resolver = self.route_resolver, self.key_resolver
             scope.trace_id, scope.span_id, scope.parent_span_id, scope.sampled = self.trace_id, self.span_id, self.parent_span_id, self.sampled
         return scope
 

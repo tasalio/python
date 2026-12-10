@@ -657,3 +657,21 @@ def test_the_logging_hook_follows_log_level_and_names_the_logger_as_the_scope() 
     found = {s["scope"]["name"]: [(r["body"]["stringValue"], r["severityText"], r["severityNumber"]) for r in s["logRecords"]] for s in scopes}
     assert found == {"app.billing": [("d", "debug", 5), ("n", "notice", 10), ("c", "critical", 18)], "tasalio-python": [("w", "warn", 13)]}
     c.close()
+
+
+def test_a_dead_ingest_costs_one_job_the_wait_and_not_every_job() -> None:
+    tried: list[str] = []
+
+    def down(method: str, url: str, *rest: Any) -> Any:
+        if url.endswith("/v1/batch"):
+            tried.append(url)
+        raise TimeoutError("no answer")
+
+    c = tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=down, default_integrations=False,
+                       flush_interval_ms=3_600_000, shutdown_timeout_ms=200)
+    for _ in range(3):
+        c.track("job done")
+        c._flush_job()
+    assert len(tried) == 1, "the hold a failure leaves stands for the jobs that follow"
+    assert not c.flush(50) and len(tried) == 2, "a flush the app asks for still tries"
+    c.close(50)

@@ -47,7 +47,8 @@ class TasalioMiddleware:
             from . import _ensure
 
             client = self._client or _ensure()
-            if not client._active:
+            # A request already inside the middleware keeps its one unit, however many times the app was wrapped.
+            if not client._active or "tasalio" in scope:
                 return None
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
             method = str(scope.get("method", "GET"))
@@ -56,6 +57,7 @@ class TasalioMiddleware:
             host = headers.get("host") or str(server[0])
             unit = client._begin_request(headers, method, str(scope.get("scheme", "http")), host, path)
             unit.scope.route_resolver = lambda: self.route(scope)
+            scope["tasalio"] = True
             return unit
         except Exception:
             return None

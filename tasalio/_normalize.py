@@ -63,6 +63,36 @@ def request_headers(headers: Mapping[str, object], pii: bool, scrub: Scrubber, e
     return out
 
 
+CONTAINERS = frozenset((dict, list, tuple, set, frozenset))
+REQUEST_TYPES = frozenset(("HttpRequest", "Request"))
+# Where each framework keeps the matched route, and the attribute of it that holds the template.
+ROUTES = (("route", "path"), ("url_rule", "rule"), ("resolver_match", "route"))
+
+
+def request_line(value: object) -> str | None:
+    """A framework's request object as its method and route, "GET /users/{id}", or None when value is not one.
+
+    Read from what the instance already holds, never through a property: Django and Werkzeug keep the method, the path
+    and the match on the request, Starlette in its ASGI scope. Without a match the path stands in, reduced.
+    """
+    try:
+        if REQUEST_TYPES.isdisjoint(kind.__name__ for kind in type(value).__mro__):
+            return None
+        found = vars(value)
+        data = found["scope"] if type(found.get("scope")) is dict else found
+        method, path = data.get("method"), data.get("path")
+        if type(method) is not str or type(path) is not str:
+            return None
+        for key, name in ROUTES:
+            match = data.get(key)
+            template = match if type(match) is str else vars(match).get(name) if match is not None else None
+            if type(template) is str and template:
+                return f"{method} /{template.lstrip('^/')}"
+        return f"{method} {reduce_path(path)}"
+    except Exception:
+        return None
+
+
 def valid_id(value: object) -> str | None:
     """A user or device id as the server accepts it, or None."""
     if isinstance(value, bool) or not isinstance(value, (str, int)):
@@ -130,6 +160,11 @@ class Normalizer:
             return str(value)
         if isinstance(value, BaseException):
             return self.text(f"{type(value).__name__}: {value}", cut)
+        if type(value) not in CONTAINERS:
+            # Before the maps: a Starlette request is a Mapping over its ASGI scope, the client's address included.
+            request = request_line(value)
+            if request:
+                return self.text(request, cut)
         if isinstance(value, (Mapping, list, tuple, set, frozenset)):
             if id(value) in path:
                 return CIRCULAR

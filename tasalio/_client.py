@@ -18,7 +18,7 @@ import urllib.parse
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from . import _errors
@@ -27,6 +27,7 @@ from ._options import DEVELOPMENT, Options, parse
 from ._redact import FILTERED, SLACK, Scrubber, tail, truncate
 from ._scope import (
     CLIENT,
+    CONSUMER,
     INTERNAL,
     MAX_SPANS_PER_TRACE,
     SERVER,
@@ -83,6 +84,25 @@ class Heartbeat:
 
     def stop(self) -> None:
         self.stopped = True
+
+
+class _Scrubber(Scrubber):
+    """A client's redaction, plus the keys a framework filters for the unit of work that is running (section 19.2)."""
+
+    def __init__(self, scope: contextvars.ContextVar[Scope | None], keys: Iterable[object] = (), values: Iterable[object] = ()) -> None:
+        super().__init__(keys, values)
+        self._scope = scope
+
+    def key(self, name: str) -> bool:
+        if super().key(name):
+            return True
+        scope = self._scope.get()
+        if scope is None or scope.key_resolver is None:
+            return False
+        try:
+            return name in scope.key_resolver()
+        except Exception:
+            return False
 
 
 class Unit:
@@ -209,13 +229,13 @@ class Client:
         self._pid = os.getpid()
         self._said: dict[str, float] = {}
         self._log: Any = logging.getLogger("tasalio")
-        self._redact_with(Scrubber())
+        self._scope_var: contextvars.ContextVar[Scope | None] = contextvars.ContextVar(f"tasalio_scope_{id(self)}", default=None)
+        self._redact_with(_Scrubber(self._scope_var))
         self._hooking: contextvars.ContextVar[bool] = contextvars.ContextVar(f"tasalio_hooking_{id(self)}", default=False)
         self._shapes: OrderedDict[tuple[Any, ...], list[float]] = OrderedDict()
         self._log_floor = LEVELS["info"]
         self._log_tokens = 0.0
         self._log_at = time.monotonic()
-        self._scope_var: contextvars.ContextVar[Scope | None] = contextvars.ContextVar(f"tasalio_scope_{id(self)}", default=None)
         self._span_var: contextvars.ContextVar[Span | None] = contextvars.ContextVar(f"tasalio_span_{id(self)}", default=None)
         self._root = Scope(self)
         self._recent: dict[tuple[Any, ...], float] = {}
@@ -245,7 +265,7 @@ class Client:
         elif opts.debug and not self._log.handlers:
             self._log.addHandler(logging.StreamHandler())
             self._log.setLevel(logging.DEBUG)
-        scrub = Scrubber(opts.redacted_keys, [*opts.redact_values, opts.key])
+        scrub = _Scrubber(self._scope_var, opts.redacted_keys, [*opts.redact_values, opts.key])
         if opts.redact_env_values:
             scrub.add(scrub.env(os.environ))
         self._redact_with(scrub)
@@ -615,6 +635,25 @@ class Client:
                    "headers": request_headers(headers, opts.send_default_pii, self._scrub, opts.request_headers)}
         agent = (header(headers, "user-agent") or "").lower()
         return self._begin(headers, method, SERVER, attributes, request, method, bot=any(b in agent for b in BOTS))
+
+    def _carried(self) -> dict[str, str]:
+        """What a job takes from the unit of work that queues it, for the job's own metadata: its trace and identity."""
+        scope = self._scope_var.get()
+        if not self._active or scope is None:
+            return {}
+        span = self._span_var.get()
+        sampled = "01" if scope.sampled else "00"
+        trace = span.traceparent() if span is not None else f"00-{scope.trace_id}-{scope.span_id}-{sampled}" if scope.trace_id and scope.span_id else ""
+        carried = {"tasalio_trace": trace, "tasalio_baggage": baggage(scope), "tasalio_user": scope.user()}
+        return {key: value for key, value in carried.items() if value}
+
+    def _begin_job(self, carried: Mapping[str, object], name: str, system: str, queue: object) -> Unit:
+        """A job's unit, continuing the trace and identity that _carried put in its metadata."""
+        headers = {"traceparent": carried.get("tasalio_trace"), "baggage": carried.get("tasalio_baggage")}
+        attributes = {"messaging.system": system, "messaging.destination.name": queue}
+        unit = self._begin({k: v for k, v in headers.items() if isinstance(v, str) and v}, name, CONSUMER, attributes)
+        unit.scope.user_id = valid_id(carried.get("tasalio_user"))
+        return unit
 
     # tracing
 
@@ -1363,6 +1402,12 @@ class Client:
             return False
         self._check_fork()
         return self._dispatcher.drain(time.monotonic() + self._budget(timeout_ms), asked=True)
+
+    def _flush_job(self) -> None:
+        """What a queue worker sends after each job (section 16.3). The hold a failure leaves stands, so an ingest that is down costs one job the wait."""
+        if self._active and self._close_result is None and not self._hooking.get():
+            self._check_fork()
+            self._dispatcher.drain(time.monotonic() + self._budget(None))
 
     @guarded(False)
     def close(self, timeout_ms: object = None) -> bool:

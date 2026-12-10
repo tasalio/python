@@ -194,14 +194,14 @@ def measure() -> dict[str, float]:
     tracemalloc.stop()
 
     wrapped = Wsgi(wsgi_app, client())
-    bare = per_call(lambda: list(wsgi_app(ENVIRON, started)), n)
+    bare = per_call(lambda: list(wsgi_app(dict(ENVIRON), started)), n)
     samples = []
     for _ in range(n):
         started_ns = time.perf_counter_ns()
-        list(wrapped(ENVIRON, started))
+        list(wrapped(dict(ENVIRON), started))
         samples.append(time.perf_counter_ns() - started_ns)
     out["wsgi_p50"], out["wsgi_p99"] = spread(samples, bare)
-    out["wsgi_bytes"] = allocated(lambda: list(wrapped(ENVIRON, started)))
+    out["wsgi_bytes"] = allocated(lambda: list(wrapped(dict(ENVIRON), started)))
 
     asgi = Asgi(asgi_app, client())
 
@@ -266,7 +266,7 @@ def soak(seconds: float) -> list[str]:
         ingest.healthy.set() if sixth % 2 == 0 else ingest.healthy.clear()
         until = began + (sixth + 1) * seconds / 6
         while (now := time.monotonic()) < until:
-            list(wrapped(ENVIRON, started))
+            list(wrapped(dict(ENVIRON), started))
             time.sleep(max(0.0, 0.005 - (time.monotonic() - now)))
         if sixth % 2 == 0:
             c.flush(10_000)

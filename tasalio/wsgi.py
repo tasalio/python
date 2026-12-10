@@ -42,7 +42,8 @@ def begin(client: Client | None, environ: dict[str, Any]) -> Unit | None:
         from . import _ensure
 
         client = client or _ensure()
-        if not client._active:
+        # A request already inside the middleware keeps its one unit, however many times the app was wrapped.
+        if not client._active or "tasalio.unit" in environ:
             return None
         headers = {k.removeprefix("HTTP_").replace("_", "-").lower(): v for k, v in environ.items()
                    if (k.startswith("HTTP_") or k in ("CONTENT_TYPE", "CONTENT_LENGTH")) and isinstance(v, str) and v}

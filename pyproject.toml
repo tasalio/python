@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
-keywords = ["error tracking", "analytics", "logging", "tracing", "opentelemetry", "django", "fastapi", "flask", "celery"]
+keywords = ["error tracking", "analytics", "logging", "tracing", "opentelemetry", "django", "fastapi", "flask", "celery", "rq", "apscheduler"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -35,6 +35,8 @@ django = ["django>=4.2"]
 fastapi = ["starlette>=0.27"]
 flask = ["flask>=2.3"]
 celery = ["celery>=5.3"]
+rq = ["rq>=2"]
+apscheduler = ["apscheduler>=3.10,<4"]
 otel = ["opentelemetry-sdk>=1.20", "opentelemetry-instrumentation>=0.41b0"]
 
 [project.urls]
@@ -64,7 +66,7 @@ python_version = "3.10"
 packages = ["tasalio"]
 
 [[tool.mypy.overrides]]
-module = ["celery.*", "kombu.*", "opentelemetry.*", "loguru.*", "uvloop.*"]
+module = ["celery.*", "kombu.*", "opentelemetry.*", "loguru.*", "uvloop.*", "rq.*", "apscheduler.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
