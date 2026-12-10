@@ -42,6 +42,7 @@ from ._transport import ERRORS, EVENTS, LOGS, MAX_PINGS, SPANS, USER_AGENT, VERS
 SPEC = "1.4.0"
 LEVELS = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "error": 17, "fatal": 21}
 ERROR_LEVELS = ("fatal", "error", "warning", "info")
+IDENTITY_ATTRIBUTES = frozenset(("user.id", "device.id", "session.id"))
 
 clients: weakref.WeakSet[Client] = weakref.WeakSet()
 
@@ -171,7 +172,7 @@ class Client:
         self._said: dict[str, float] = {}
         self._log: Any = logging.getLogger("tasalio")
         self._norm = Normalizer()
-        self._attr_norm = Normalizer(max_string=4096)
+        self._attr_norm = Normalizer(max_string=4096, keep=IDENTITY_ATTRIBUTES)
         self._scope_var: contextvars.ContextVar[Scope | None] = contextvars.ContextVar(f"tasalio_scope_{id(self)}", default=None)
         self._span_var: contextvars.ContextVar[Span | None] = contextvars.ContextVar(f"tasalio_span_{id(self)}", default=None)
         self._root = Scope(self)
@@ -201,7 +202,8 @@ class Client:
             self._log.addHandler(logging.StreamHandler())
             self._log.setLevel(logging.DEBUG)
         self._norm = Normalizer(opts.redacted_keys)
-        self._attr_norm = Normalizer(opts.redacted_keys, max_string=4096)
+        # "session" is a sensitive word, but a span's own session.id is what links it to its session.
+        self._attr_norm = Normalizer(opts.redacted_keys, max_string=4096, keep=IDENTITY_ATTRIBUTES)
         for problem in problems:
             self._say("warn", problem, problem)
         if not opts.enabled:
@@ -863,7 +865,7 @@ class Client:
         self._send_traits(user, None, set_, set_once, unset)
 
     def _send_traits(self, user: str, device: str | None, set_: object, set_once: object, unset: object, always: bool = False) -> None:
-        sets, once, unsets, drops = parse_traits(set_, set_once, unset)
+        sets, once, unsets, drops = parse_traits(set_, set_once, unset, self._norm.redacted)
         if drops:
             self._say("warn", "traits", f"traits left out: {json.dumps(drops)[:300]}")
         entry: dict[str, Any] = {"user_id": user}

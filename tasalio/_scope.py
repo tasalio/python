@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
-from ._normalize import truncate, valid_id
+from ._normalize import FILTERED, is_sensitive, truncate, valid_id
 
 if TYPE_CHECKING:
     from ._client import Client
@@ -122,7 +122,10 @@ class Scope:
         if len(self.tags) >= 32 and key not in self.tags:
             self._say("warn", "tags", "an error carries at most 32 tags; this one was not set")
             return
-        text = str(value) if isinstance(value, (str, int, float, bool)) else self._client._dumps_value(value)
+        if is_sensitive(key, self._client._norm.redacted):
+            text = FILTERED
+        else:
+            text = str(value) if isinstance(value, (str, int, float, bool)) else self._client._dumps_value(value)
         self.tags[truncate(key, 32)] = truncate(text, 200)
 
     @guarded()
@@ -143,7 +146,7 @@ class Scope:
             if value is None:
                 self.context.pop(name, None)
             else:
-                self.context[truncate(name, 128)] = normalize(value, 2)
+                self.context[truncate(name, 128)] = normalize(value, 2, name)
         else:
             self._say("warn", "set_context", "set_context needs a name and a mapping, or a mapping")
 

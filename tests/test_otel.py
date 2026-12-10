@@ -26,7 +26,7 @@ def test_otel_setup_exports_spans_with_identity() -> None:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         c = tasalio.init(key="tsl_sk_x", host="https://h", transport=transport, default_integrations=False, integrations=[])
         assert tasalio.otel.setup()
-        unit = c._begin({"baggage": "tasalio.device_id=d5"}, "GET", 2)
+        unit = c._begin({"baggage": "tasalio.device_id=d5,tasalio.session_id=s5"}, "GET", 2)
         with trace.get_tracer("app").start_as_current_span("handler") as span:
             c.set_user("u5")
             requests.get(f"http://127.0.0.1:{server.server_address[1]}/x")
@@ -45,4 +45,4 @@ def test_otel_setup_exports_spans_with_identity() -> None:
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     out = result.stdout.strip().splitlines()[-1]
-    assert out == '{"names": ["GET", "handler", "own"], "identity": {"device.id": "d5"}, "trace": true}', out + result.stderr
+    assert out == '{"names": ["GET", "handler", "own"], "identity": {"device.id": "d5", "session.id": "s5"}, "trace": true}', out + result.stderr

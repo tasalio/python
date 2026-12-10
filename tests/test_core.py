@@ -313,3 +313,32 @@ def test_release_is_read_only_from_the_variables_the_spec_lists() -> None:
 
     assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "K_REVISION": "api-00042-xyz"})[0].release is None
     assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "GITHUB_SHA": "abc123"})[0].release == "abc123"
+
+
+def test_every_surface_redacts_sensitive_keys() -> None:
+    recorder = Recorder()
+    c = client(recorder, redacted_keys=["plan"])
+    c.identify("u1", {"api_token": "t1", "plan": "pro", "email": "a@example.com"}, {"session_id": "s1"})
+    c.set_traits({"password": "p1"})
+    c.set_tags({"auth_token": "t2", "plan": "pro", "region": "eu"})
+    c.set_context("credentials", {"user": "x"})
+    c.set_context({"plan": "pro"})
+    c.add_breadcrumb({"message": "b", "data": {"secret": "s2"}})
+    c.capture_message("m", {"tags": {"session": "s3", "build": "7"}, "context": {"plan": "pro"}})
+    c.track("e", {"password": "p2", "plan": "pro"})
+    c.start_span("s", lambda: None, {"auth_token": "t3", "plan": "pro", "session.id": "s9", "device.id": "d9"})
+    c.logger.info("l", {"secret": "s4", "plan": "pro"})
+    assert c.flush()
+    identify, traits = recorder.items("/v1/batch", "identify")
+    assert identify["$set"] == {"api_token": "[Filtered]", "plan": "[Filtered]", "$email": "a@example.com"}
+    assert identify["$set_once"] == {"session_id": "[Filtered]"} and traits["$set"] == {"password": "[Filtered]"}
+    [error] = recorder.items("/v1/errors")
+    assert error["tags"] == {"auth_token": "[Filtered]", "plan": "[Filtered]", "region": "eu", "session": "[Filtered]", "build": "7"}
+    assert error["context"]["credentials"] == "[Filtered]" and error["context"]["plan"] == "[Filtered]"
+    assert error["breadcrumbs"][0]["data"] == {"secret": "[Filtered]"}
+    assert recorder.items("/v1/batch")[0]["payload"] == {"password": "[Filtered]", "plan": "[Filtered]"}
+    [span] = recorder.items("/v1/traces")
+    assert attrs(span)["auth_token"] == "[Filtered]" and attrs(span)["plan"] == "[Filtered]"
+    assert attrs(span)["session.id"] == "s9" and attrs(span)["device.id"] == "d9" and attrs(span)["user.id"] == "u1"
+    [log] = recorder.items("/v1/logs")
+    assert attrs(log)["secret"] == "[Filtered]" and attrs(log)["plan"] == "[Filtered]"

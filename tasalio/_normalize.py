@@ -101,10 +101,12 @@ def valid_id(value: object) -> str | None:
 class Normalizer:
     """A bounded, JSON-safe copy of whatever the app hands over. Never raises."""
 
-    def __init__(self, redacted: Iterable[str] = (), max_string: int = MAX_STRING_BYTES, max_depth: int = MAX_DEPTH) -> None:
+    def __init__(self, redacted: Iterable[str] = (), max_string: int = MAX_STRING_BYTES, max_depth: int = MAX_DEPTH,
+                 keep: frozenset[str] = frozenset()) -> None:
         self.redacted = [w for w in redacted if isinstance(w, str) and w]
         self.max_string = max_string
         self.max_depth = max_depth
+        self.keep = keep
 
     def props(self, value: object, limit: int = MAX_PROPERTIES) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -112,11 +114,11 @@ class Normalizer:
         for key, read in _items(value):
             if len(out) >= limit:
                 break
-            out[key] = self._visit(key, read, 1, set(), budget)
+            out[key] = self._visit("" if key in self.keep else key, read, 1, set(), budget)
         return out
 
-    def value(self, value: object, depth: int = 1) -> Any:
-        return self._visit("", lambda: value, depth, set(), [MAX_NODES])
+    def value(self, value: object, depth: int = 1, key: str = "") -> Any:
+        return self._visit(key, lambda: value, depth, set(), [MAX_NODES])
 
     def _visit(self, key: str, read: Any, depth: int, path: set[int], budget: list[int]) -> Any:
         try:
@@ -196,11 +198,12 @@ def fnv1a(unit: str) -> float:
     return h / 0xFFFFFFFF
 
 
-def parse_traits(set_: object, set_once: object, unset: object) -> tuple[dict[str, Any], dict[str, Any], list[str], list[dict[str, str]]]:
+def parse_traits(set_: object, set_once: object, unset: object,
+                 redacted: Iterable[str] = ()) -> tuple[dict[str, Any], dict[str, Any], list[str], list[dict[str, str]]]:
     drops: list[dict[str, str]] = []
     budget = [100]
-    sets = _trait_map(set_, budget, drops)
-    once = _trait_map(set_once, budget, drops)
+    sets = _trait_map(set_, budget, drops, redacted)
+    once = _trait_map(set_once, budget, drops, redacted)
     unsets: list[str] = []
     if isinstance(unset, (list, tuple)):
         for key in unset:
@@ -226,7 +229,7 @@ def _canonical(key: str) -> str | None:
     return TRAIT_ALIASES.get(key.lower().replace("_", ""), key)
 
 
-def _trait_map(value: object, budget: list[int], drops: list[dict[str, str]]) -> dict[str, Any]:
+def _trait_map(value: object, budget: list[int], drops: list[dict[str, str]], redacted: Iterable[str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for raw, read in _items(value):
         key = _canonical(raw)
@@ -247,5 +250,5 @@ def _trait_map(value: object, budget: list[int], drops: list[dict[str, str]]) ->
             drops.append({"key": raw, "code": code or "reserved_key"})
         else:
             budget[0] -= 1
-            out[key] = item
+            out[key] = FILTERED if is_sensitive(key, redacted) else item
     return out
