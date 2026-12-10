@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+### Behaviour
+
+- An object the SDK does not know, in properties, context, tags or log and span attributes, is sent as its type name, such as `[QuerySet]`. Before, its `repr()` ran the app's code (a QuerySet ran SQL) and sent what it returned, so the request on every `django.request` log record left with its query string and any reset token in it. `Decimal` and `UUID` values go as their text.
+- Traits, tags (on the scope or with one capture) and named `set_context` blocks are `[Filtered]` under a sensitive key or one in `redacted_keys`, as properties, breadcrumb data and attributes already were. A span's own `user.id`, `device.id` and `session.id` are kept.
+- The release is no longer read from `FLY_IMAGE_REF`, which the server refuses, or `K_REVISION`.
+- One deadline covers a whole request to ingest, compressing, DNS and connecting included. Before, `request_timeout_ms` bounded each socket read, so a server answering a byte at a time held the sender far longer.
+
 ## 0.2.0
 
 ### Behaviour
