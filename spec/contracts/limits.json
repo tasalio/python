@@ -110,7 +110,10 @@
         "compression": [
             "gzip"
         ],
-        "maxNameBytes": 64
+        "maxNameBytes": 64,
+        "maxSymbolFileBytes": 67108864,
+        "maxSymbolFilesPerRequest": 4,
+        "maxSymbolFilesPerRelease": 16
     },
     "replay": {
         "maxHeaderBytes": 16384,

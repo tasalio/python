@@ -25,6 +25,7 @@
     "Node with async frames, a file URL and the async separator": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
     "a webpack (error: …) wrapper is unwrapped": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
     "a recursion is collapsed to one copy of its cycle": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",
+    "Dart built with --split-debug-info: address frames and the image they belong to": "A Dart AOT crash dump; Python frames always have a file and a line, so there are no addresses to send",
     "globals that cannot be patched": "Python cannot freeze the stdlib classes the SDK patches; a patch that fails is covered by tests/test_core.py"
   }
 }
