@@ -403,7 +403,8 @@ def test_html_is_never_ingests_answer() -> None:
     d = c._dispatcher
     [entry] = d.queues[next(s for s in d.queues if s.path == "/v1/batch")]
     assert entry.attempts == 0 and not d.stopped and d.strikes == {}
-    assert 290 < d.until["event"] - time.monotonic() <= 300
+    # The hold is the clock plus the wait, so on a coarse clock it can come out a float's rounding above the wait.
+    assert 290 < d.until["event"] - time.monotonic() <= 300 + 1e-9
     c.close(100)
 
 
@@ -466,7 +467,8 @@ def test_a_408_or_a_bare_503_waits_ten_seconds_which_only_an_explicit_flush_lift
     c.track("e")
     assert not c.flush(100)
     d = c._dispatcher
-    assert 9 < d.until["event"] - time.monotonic() <= 10
+    # The hold is the clock plus the wait, so on a coarse clock it can come out a float's rounding above the wait.
+    assert 9 < d.until["event"] - time.monotonic() <= 10 + 1e-9
     c._send_due()
     assert len(sent) == 1, "the sender waits out the floor"
     assert not c.flush(100) and len(sent) == 2, "an explicit flush tries again at once"
