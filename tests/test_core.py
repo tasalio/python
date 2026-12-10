@@ -308,11 +308,30 @@ def test_sync_capture_never_waits_on_the_network() -> None:
     c.close(100)
 
 
-def test_release_is_read_only_from_the_variables_the_spec_lists() -> None:
+def test_release_is_read_only_from_the_variables_the_spec_lists(tmp_path: Any) -> None:
     from tasalio._options import parse
 
-    assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "K_REVISION": "api-00042-xyz"})[0].release is None
-    assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "GITHUB_SHA": "abc123"})[0].release == "abc123"
+    def release(environ: dict[str, str]) -> str | None:
+        return parse({}, environ)[0].release
+
+    names = [
+        "TASALIO_RELEASE", "VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA",
+        "HEROKU_SLUG_COMMIT", "HEROKU_BUILD_COMMIT", "SOURCE_VERSION", "GITHUB_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
+        "CI_COMMIT_SHA", "BITBUCKET_COMMIT", "CIRCLE_SHA1", "BUILD_SOURCEVERSION", "CODEBUILD_RESOLVED_SOURCE_VERSION",
+        "AWS_COMMIT_ID", "BUILDKITE_COMMIT", "DRONE_COMMIT_SHA", "SEMAPHORE_GIT_SHA", "CIRRUS_CHANGE_IN_REPO", "CM_COMMIT",
+        "GIT_CLONE_COMMIT_HASH", "TRAVIS_PULL_REQUEST_SHA", "COMMIT_REF", "GIT_COMMIT", "BUILD_VCS_NUMBER",
+    ]
+    for i, name in enumerate(names):
+        assert release({n: n.lower() for n in names[i:]}) == name.lower()
+        assert release({name: name, **{n: "" for n in names[:i]}}) is None
+    assert release({"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "K_REVISION": "api-00042-xyz"}) is None
+    assert release({"TASALIO_RELEASE": "TASALIO_RELEASE", "GIT_COMMIT": "abc123"}) == "abc123"
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"head": {"sha": "head1"}}}))
+    pull = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event), "GITHUB_SHA": "merge1"}
+    assert release(pull) == "head1"
+    assert release({**pull, "GITHUB_EVENT_NAME": "push"}) == "merge1"
+    assert release({**pull, "SOURCE_VERSION": "source1"}) == "source1"
 
 
 def test_invalid_id_warnings_never_run_app_code(caplog: Any) -> None:
