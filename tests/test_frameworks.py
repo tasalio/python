@@ -296,6 +296,25 @@ def test_logging_handler_turns_exceptions_into_errors() -> None:
     assert error["breadcrumbs"][0]["message"] == "charging card"
 
 
+def test_a_request_on_a_log_record_goes_as_its_type_name() -> None:
+    class WSGIRequest:
+        def __repr__(self) -> str:
+            return "<WSGIRequest: POST '/password/reset/?token=s3cr3t'>"
+
+    recorder = Recorder()
+    c = client(recorder)
+    log = logging.getLogger("django.request")
+    handler = tasalio.LoggingHandler(client=c)
+    log.addHandler(handler)
+    try:
+        log.warning("Bad Request: %s", "/password/reset/", extra={"status_code": 400, "request": WSGIRequest()})
+    finally:
+        log.removeHandler(handler)
+    assert c.flush()
+    [record] = recorder.items("/v1/logs")
+    assert attrs(record)["request"] == "[WSGIRequest]" and attrs(record)["status_code"] == 400
+
+
 def test_loguru_sink() -> None:
     loguru = pytest.importorskip("loguru")
     import tasalio.loguru

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import functools
 import json
 import math
 import re
 import urllib.parse
+import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -136,6 +138,8 @@ class Normalizer:
             return value if math.isfinite(value) else None
         if isinstance(value, (datetime.datetime, datetime.date)):
             return value.isoformat()
+        if type(value) in (decimal.Decimal, uuid.UUID):
+            return str(value)
         if isinstance(value, BaseException):
             return truncate(f"{type(value).__name__}: {value}", self.max_string)
         if isinstance(value, (Mapping, list, tuple, set, frozenset)):
@@ -160,7 +164,8 @@ class Normalizer:
                 return items
             finally:
                 path.discard(id(value))
-        return truncate(repr(value), self.max_string)
+        # repr() and str() are app code: a QuerySet runs SQL, a request repr carries its query string.
+        return f"[{type(value).__name__}]"
 
 
 def _items(value: object) -> list[tuple[str, Any]]:
@@ -170,7 +175,13 @@ def _items(value: object) -> list[tuple[str, Any]]:
         keys = list(value.keys())[:MAX_NODES]
     except Exception:
         return []
-    return [(truncate(k if isinstance(k, str) else repr(k), 128), lambda k=k: value[k]) for k in keys]
+    return [(truncate(_key(k), 128), lambda k=k: value[k]) for k in keys]
+
+
+def _key(key: object) -> str:
+    if isinstance(key, str):
+        return key
+    return repr(key) if type(key) in (int, float, bool, type(None)) else f"[{type(key).__name__}]"
 
 
 def dumps(value: object) -> str:

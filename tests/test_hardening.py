@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import decimal
 import gzip
 import http.server
 import json
@@ -158,6 +159,28 @@ def test_a_lone_surrogate_costs_nothing_else() -> None:
     assert c.flush()
     assert [e["name"] for e in recorder.items("/v1/batch")] == ["fine", "odd?"]
     assert recorder.items("/v1/batch")[0]["payload"] == {"bad": "?"}
+
+
+def test_normalising_never_runs_app_code() -> None:
+    calls: list[str] = []
+
+    class QuerySet:
+        def __repr__(self) -> str:
+            calls.append("repr")
+            return "<QuerySet [<User: ann>]>"
+
+        __str__ = __repr__
+
+    recorder = Recorder()
+    c = client(recorder)
+    c.track("e", {"users": QuerySet(), "by": {QuerySet(): 1}, "total": decimal.Decimal("9.99")})
+    c.capture_message("m", {"context": {"users": QuerySet()}})
+    c.logger.info("l", {"users": QuerySet()})
+    assert c.flush()
+    assert recorder.items("/v1/batch")[0]["payload"] == {"users": "[QuerySet]", "by": {"[QuerySet]": 1}, "total": "9.99"}
+    assert recorder.items("/v1/errors")[0]["context"]["users"] == "[QuerySet]"
+    assert attrs(recorder.items("/v1/logs")[0])["users"] == "[QuerySet]"
+    assert calls == []
 
 
 def test_a_fault_while_building_a_batch_is_counted_not_lost(monkeypatch: Any) -> None:
