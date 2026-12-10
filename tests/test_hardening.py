@@ -30,7 +30,7 @@ needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork on this
 
 
 class Ingest:
-    """A local stub ingest whose answer is switched by `mode`: ok, 500, 429, 413, slow, reset, garbage."""
+    """A local stub ingest whose answer is switched by `mode`: ok, 500, 429, 413, slow, drip, reset, garbage."""
 
     def __init__(self) -> None:
         self.mode = "ok"
@@ -59,6 +59,12 @@ class Ingest:
                     self.close_connection = True
                     return
                 if mode == "slow" and ingest.stopped.wait(10):
+                    return
+                if mode == "drip":
+                    for byte in b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}":
+                        if ingest.stopped.wait(0.05):
+                            return
+                        self.wfile.write(bytes([byte]))
                     return
                 items = body.get("batch") or body.get("errors") or []
                 status = {"500": 500, "429": 429}.get(mode, 413 if mode == "413" and len(items) > 10 else 202)
@@ -115,6 +121,35 @@ def test_a_failing_ingest_never_slows_or_breaks_the_app(ingest: Ingest, mode: st
     assert ok is (mode == "413")
     if mode == "413":
         assert len(ingest.items) == 400
+
+
+@pytest.mark.parametrize("stall", ["drip", "dns"])
+def test_one_deadline_covers_the_whole_request(ingest: Ingest, monkeypatch: Any, stall: str) -> None:
+    ingest.mode = "drip"
+    if stall == "dns":
+        resolve = socket.getaddrinfo
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: (ingest.stopped.wait(5), resolve(*a, **k))[1])
+    started = time.monotonic()
+    with pytest.raises(OSError):
+        HttpTransport(ingest.url, None, lambda *a: None)("POST", ingest.url + "/v1/batch", b"{}", {}, 0.5)
+    assert time.monotonic() - started < 0.75
+
+
+def test_compressing_counts_against_the_request_deadline(monkeypatch: Any) -> None:
+    timeouts: list[float] = []
+
+    def transport(method: str, url: str, body: bytes, headers: Any, timeout: float) -> Any:
+        if url.endswith("/v1/batch"):
+            timeouts.append(timeout)
+        return 202, {}, b"{}"
+
+    c = tasalio.Client(key="tsl_sk_x", host="https://h", transport=transport, default_integrations=False, request_timeout_ms=500)
+    compress = gzip.compress
+    monkeypatch.setattr(gzip, "compress", lambda *a: (time.sleep(0.3), compress(*a))[1])
+    c.track("e", {f"p{i}": "x" * 200 for i in range(10)})
+    assert c.flush()
+    assert timeouts and max(timeouts) <= 0.25
+    c.close(100)
 
 
 def test_a_heartbeat_never_waits_on_the_ingest_and_each_ping_goes_once_in_order(ingest: Ingest) -> None:

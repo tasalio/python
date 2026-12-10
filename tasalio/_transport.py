@@ -3,11 +3,13 @@ from __future__ import annotations
 import base64
 import contextvars
 import email.utils
+import functools
 import gzip
 import http.client
 import json
 import os
 import random
+import socket
 import ssl
 import threading
 import time
@@ -159,15 +161,41 @@ class HttpTransport:
     def __call__(self, method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> tuple[int, Mapping[str, str], bytes]:
         if self.pid != os.getpid():
             self._fresh()
-        if not self.lock.acquire(blocking=False):
-            return self._request(method, url, body, headers, timeout, keep=False)
+        outcome: list[Any] = []
+        conns: list[http.client.HTTPConnection] = []
+        attempt = functools.partial(self._attempt, outcome, conns, method, url, body, headers, timeout)
+        # A socket timeout bounds each read, not the request, and nothing bounds a DNS lookup, so the request runs
+        # on its own thread and is given up at the deadline.
+        worker = threading.Thread(target=contextvars.copy_context().run, args=(attempt,), name="tasalio-request", daemon=True)
         try:
-            return self._request(method, url, body, headers, timeout, keep=True)
-        finally:
-            self.lock.release()
+            worker.start()
+        except RuntimeError:
+            attempt()
+        else:
+            worker.join(timeout)
+        if not outcome:
+            for conn in conns:
+                _abort(conn)
+            raise TimeoutError(f"no answer within {timeout:.2f}s")
+        if isinstance(outcome[0], BaseException):
+            raise outcome[0]
+        return outcome[0]  # type: ignore[no-any-return]
+
+    def _attempt(self, outcome: list[Any], conns: list[http.client.HTTPConnection], method: str, url: str, body: bytes,
+                 headers: Mapping[str, str], timeout: float) -> None:
+        try:
+            if not self.lock.acquire(blocking=False):
+                outcome.append(self._request(method, url, body, headers, timeout, False, conns))
+                return
+            try:
+                outcome.append(self._request(method, url, body, headers, timeout, True, conns))
+            finally:
+                self.lock.release()
+        except BaseException as error:
+            outcome.append(error)
 
     def _request(self, method: str, url: str, body: bytes, headers: Mapping[str, str], timeout: float,
-                 keep: bool) -> tuple[int, Mapping[str, str], bytes]:
+                 keep: bool, conns: list[http.client.HTTPConnection]) -> tuple[int, Mapping[str, str], bytes]:
         parts = urllib.parse.urlsplit(url)
         if parts.netloc not in self.proxies:
             self.proxies[parts.netloc] = _proxy(parts)
@@ -175,6 +203,7 @@ class HttpTransport:
         key = (parts.scheme, parts.netloc)
         reused = keep and self.conn is not None and self.conn[0] == key
         conn = self.conn[1] if reused and self.conn else self._connect(parts, proxy, timeout)
+        conns.append(conn)
         if keep:
             self.conn = None
         target = url if proxy and parts.scheme == "http" else (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
@@ -189,7 +218,7 @@ class HttpTransport:
         except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
             conn.close()
             if reused:
-                return self._request(method, url, body, headers, timeout, keep)
+                return self._request(method, url, body, headers, timeout, keep, conns)
             raise
         except BaseException:
             conn.close()
@@ -221,6 +250,14 @@ class HttpTransport:
             except (OSError, ssl.SSLError) as error:
                 self.say("warn", "ca_certs", f"could not load the CA bundle {self.ca_certs!r} ({error}); using the system's certificates")
         return ssl.create_default_context()
+
+
+def _abort(conn: http.client.HTTPConnection) -> None:
+    try:
+        if conn.sock is not None:
+            conn.sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def _proxy(parts: urllib.parse.SplitResult) -> tuple[str, int, str | None] | None:
@@ -553,11 +590,12 @@ class Dispatcher:
             self._commit(taken)
 
     def _send(self, path: str, body: bytes, use_gzip: bool, deadline: float) -> tuple[int, Mapping[str, str], bytes]:
+        limit = min(time.monotonic() + self.request_timeout, deadline)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}", "User-Agent": USER_AGENT}
         if use_gzip and len(body) > 1024:
             body = gzip.compress(body, 6)
             headers["Content-Encoding"] = "gzip"
-        timeout = max(0.05, min(self.request_timeout, deadline - time.monotonic()))
+        timeout = max(0.05, limit - time.monotonic())
         token = sending.set(True)
         try:
             status, response_headers, raw = self.transport("POST", self.host + path, body, headers, timeout)
