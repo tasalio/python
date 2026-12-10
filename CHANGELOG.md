@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0
+
+### Behaviour
+
+- Heartbeats are addressed by handle, the name the heartbeat has in Tasalio: `tasalio.monitor("nightly-sync")`, `check_in("nightly-sync", "ok", {...})` and `with_heartbeat` send `POST /v1/check-ins` with the secret key. Monitor config (`schedule` or `interval_seconds`, `timezone`, `grace`, `name`) creates the heartbeat when the handle is new and updates it after. `start_heartbeat(handle)` checks in every minute for a worker that runs for good. A run is its own scope, and its start and finish share a run id, a trace and a duration from the monotonic clock. A check-in is retried in order up to three times, nothing more is sent for a handle after a 404, at most 100 wait (the newest is dropped), an exit code is a status, and failure output is the last 10,000 bytes, redacted. A run still open at `close` or a signal is failed. A 32-hex ping token keeps working.
+- Breaking: heartbeats are off when the environment is `development`, `dev`, `local`, `test` or `testing`, unless `heartbeats=True` or `TASALIO_HEARTBEATS=1`.
+- Every string the SDK sends passes the specification's value patterns: private keys, credentials in URLs and query strings, assigned secrets, JWTs, cloud and payment provider keys, `Bearer` and `Basic` credentials, card numbers and IBANs become `[Filtered]` in error messages, source lines, breadcrumbs, properties, traits, tags, context, span names and attributes, log bodies and attributes, and heartbeat output. Redaction runs after the `before_*` hooks and before a string is cut to its limit. New options `redact_values`, `redact_env_values` (on: the values of environment variables whose names are sensitive keys, and the SDK's own key, are filtered wherever they appear) and `request_headers`; `redacted_keys` takes compiled patterns, and keys are split at acronyms (`AWSSecretKey`). A request header that carries a client IP is sent only with `send_default_pii`, also when `request_headers` names it.
+- Breaking: `max_queue_size` is 10,000 by default (was 1,000), with `max_queue_bytes` (16 MiB) beside it. Logs and spans are queued apart, each with its own count, and never push out an event or an error; over the byte cap spans go first, then logs, then events, an error last. `max_batch_size` (1,000) is halved after a timeout and restored by the next accepted request.
+- SIGTERM and SIGINT flush within `shutdown_timeout_ms` and then end the process as the signal would have, when the app and its server installed no handler of their own. `handle_signals=False` or `TASALIO_HANDLE_SIGNALS=0` turns it off.
+- Transport: a 408 is retried; a `Retry-After` wait is clamped to one hour; an HTML answer, or a 401 or 403 that is not ingest's own, is a network failure and no longer switches the SDK off; a reused connection that resets before the response is retried once on a new one. Requests carry `sent_at`, and `client_report.overhead` reports what the SDK cost.
+- Logs: `log_level` (`info`) and `max_logs_per_second` (1,000) decide what is sent, for the `logging` hook too. The logger's name is the OTLP scope's name instead of a `logger.name` attribute, a level keeps its own name (`warning`, `critical`, `notice`), a mapping logged as the message is sent as JSON with its keys as attributes and an exception as `Type: message` with its stack, and the OTLP limits apply (128 attributes, 2,048-byte values, a 32,768-byte body).
+- Errors: at most `max_errors_per_minute` (100) of one kind are sent. An exception that was never raised gets the capture site's stack. Source context comes only from regular files of at most 2 MiB, lines are cut at 256 bytes, and `source_context_lines` sets how many are sent (`0` for none). `event_id` and `timestamp` can be given with a capture or a `track`.
+- Celery: a worker sends what is queued after each task that is not run eagerly. A beat entry's `tasalio_heartbeat` header takes a handle, and beat sends the entry's crontab and timezone, or its interval, as the heartbeat's schedule; `tasalio.celery.setup(all_jobs=True)` gives every beat entry a heartbeat named after it. Check-ins carry the task's duration.
+- New: `tasalio.rq.setup()` gives each RQ job a scope and a CONSUMER span on the trace and identity of the code that enqueued it, reports its failure with mechanism `job`, and sends what is queued after each job. `tasalio.apscheduler.setup(scheduler)` checks in the jobs marked with `@tasalio.apscheduler.heartbeat("handle")`, with their trigger as the schedule; `all_jobs=True` covers every cron and interval job.
+- Django: the names a view gives `sensitive_post_parameters` are `[Filtered]` in whatever is recorded during its request.
+- A framework's request object (Django, Flask, Starlette) passed as a property or context value is sent as its method and route, such as `GET /users/{id}`. A Starlette request was sent as its whole ASGI scope before, the client's address included.
+- An app wrapped twice by the WSGI or ASGI middleware, or Flask's `init_app` called twice, gives a request one scope and one span instead of two.
+- A request from a bot (the specification's user-agent list) gets no span; an error during it is still captured.
+- A lone surrogate in a string is sent as U+FFFD, and strings are cut on a code point.
+- The machine's host name is never read; `server_name` sends one as `host.name` and `$server_name`.
+- A span's duration is measured on the monotonic clock. Django SQL spans replace every literal (strings, numbers, hex, dollar-quoted) and cut the statement at 16 KiB first.
+- A capture made inside a `before_*` hook runs no hook, and `flush` called from one returns `False` at once.
+- A timestamp no longer allocates 4 KiB, and a repeated error is recognised before its stack is read (1 µs). `benchmarks/bench.py` measures the specification's budgets and CI gates on them.
+- The release is also read from `KAMAL_VERSION`, after the other hosting platforms' variables and before CI's.
+- Spec 1.5.0.
+
 ## 0.2.1
 
 ### Behaviour
