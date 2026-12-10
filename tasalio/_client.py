@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from . import _errors
-from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, parse_traits, reduce_path, reduce_url, request_headers, truncate, valid_id
+from ._normalize import MAX_PROPERTIES, Normalizer, dumps, fnv1a, label, parse_traits, reduce_path, reduce_url, request_headers, truncate, valid_id
 from ._options import Options, parse
 from ._scope import (
     CLIENT,
@@ -671,7 +671,7 @@ class Client:
                 continue
             value = valid_id(opts[key]) if key != "session_id" else (opts[key] if isinstance(opts[key], str) and opts[key] else None)
             if value is None:
-                self._say("warn", f"invalid:{key}", f"refused an invalid {key}: {truncate(repr(opts[key]), 60)}")
+                self._say("warn", f"invalid:{key}", f"refused an invalid {key}: {truncate(label(opts[key]), 60)}")
                 return None, None, None, False
             if key == "user_id":
                 user = value
@@ -837,7 +837,7 @@ class Client:
             return
         uid = valid_id(user_id)
         if uid is None:
-            self._say("warn", "identify", f"identify ignored an invalid user id: {truncate(repr(user_id), 60)}")
+            self._say("warn", "identify", f"identify ignored an invalid user id: {truncate(label(user_id), 60)}")
             self._count("invalid", "identify")
             return
         scope = self._scope()

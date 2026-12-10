@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
-from ._normalize import FILTERED, is_sensitive, truncate, valid_id
+from ._normalize import FILTERED, is_sensitive, label, truncate, valid_id
 
 if TYPE_CHECKING:
     from ._client import Client
@@ -110,7 +110,7 @@ class Scope:
         raw = user.get("id") if isinstance(user, Mapping) else user
         uid = valid_id(raw)
         if uid is None:
-            self._say("warn", "set_user", f"set_user ignored an invalid user id: {truncate(repr(raw), 60)}")
+            self._say("warn", "set_user", f"set_user ignored an invalid user id: {truncate(label(raw), 60)}")
             return
         self.user_id = uid
 

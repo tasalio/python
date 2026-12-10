@@ -181,9 +181,12 @@ def _items(value: object) -> list[tuple[str, Any]]:
 
 
 def _key(key: object) -> str:
-    if isinstance(key, str):
-        return key
-    return repr(key) if type(key) in (int, float, bool, type(None)) else f"[{type(key).__name__}]"
+    return key if isinstance(key, str) else label(key)
+
+
+def label(value: object) -> str:
+    """A builtin scalar's repr, else its type name: repr() of anything else is app code."""
+    return repr(value) if type(value) in (str, int, float, bool, type(None)) else f"[{type(value).__name__}]"
 
 
 def dumps(value: object) -> str:

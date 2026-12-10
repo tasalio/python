@@ -315,6 +315,25 @@ def test_release_is_read_only_from_the_variables_the_spec_lists() -> None:
     assert parse({}, {"FLY_IMAGE_REF": "registry.fly.io/app:deployment-01J", "GITHUB_SHA": "abc123"})[0].release == "abc123"
 
 
+def test_invalid_id_warnings_never_run_app_code(caplog: Any) -> None:
+    calls: list[str] = []
+
+    class Account:
+        def __repr__(self) -> str:
+            calls.append("repr")
+            return "<Account ann@example.com>"
+
+        __str__ = __repr__
+
+    c = client(Recorder())
+    c.set_user(Account())
+    c.identify(Account())
+    c.track("e", None, {"user_id": Account()})
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len([w for w in warnings if w.endswith("[Account]")]) == 3, warnings
+    assert calls == []
+
+
 def test_every_surface_redacts_sensitive_keys() -> None:
     recorder = Recorder()
     c = client(recorder, redacted_keys=["plan"])
