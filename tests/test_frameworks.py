@@ -996,7 +996,8 @@ def test_celery_worker_flushes_after_each_task(quiet_celery: None) -> None:
         assert sent.delay().get(timeout=10, interval=0.01) == "done"
         assert wait_for(lambda: waited)
         assert sent.delay().get(timeout=10, interval=0.01) == "done"
-    assert 0 < max(waited) <= 0.3
+    # The time left is the deadline minus the clock, so on a coarse clock it can come out a float's rounding above 0.3.
+    assert 0 < max(waited) <= 0.3 + 1e-9
 
 
 def test_celery_captures_a_failure_once() -> None:
