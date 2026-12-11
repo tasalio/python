@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A failed APScheduler heartbeat run's error is captured inside the run's unit of work, so it carries the run's trace.
+
 ## 0.4.0
 
 ### Behaviour

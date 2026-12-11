@@ -1370,6 +1370,13 @@ def test_apscheduler_each_run_is_a_unit_with_a_fresh_trace() -> None:
     assert all(traces) and traces[0] != traces[1]
 
 
+def test_apscheduler_a_failed_run_s_error_carries_the_run_s_trace() -> None:
+    recorder, _, finishes = aps_run(True)
+    [error] = recorder.items("/v1/errors")
+    [run] = [s for s in recorder.items("/v1/traces") if s["name"] == "Billing retry"]
+    assert (error["trace_id"], error["event_id"]) == (run["traceId"], finishes["billing"]["eventId"])
+
+
 def test_an_eager_celery_task_continues_the_caller_s_trace_and_user() -> None:
     celery = pytest.importorskip("celery")
     import tasalio.celery

@@ -30,6 +30,9 @@ __all__ = ["heartbeat", "setup"]
 F = TypeVar("F", bound=Callable[..., Any])
 MARK = "tasalio_heartbeat"
 CRON_FIELDS = ("minute", "hour", "day", "month", "day_of_week")
+JOB = {"mechanism": "job", "handled": False}
+# The event id a run's error was captured under, for the fail check-in the listener sends once the run has ended.
+EVENT = "__tasalio_event__"
 _hooked: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
@@ -55,11 +58,8 @@ def setup(scheduler: Any, client: Client | None = None) -> None:
     warned: set[str] = set()
     lock = threading.Lock()
 
-    def plan(c: Client, event: Any) -> tuple[str, dict[str, Any] | None] | None:
+    def plan(c: Client, job: Any) -> tuple[str, dict[str, Any] | None] | None:
         """The handle a job checks in to and the monitor config its start carries, or None for a job with no heartbeat."""
-        job = scheduler.get_job(event.job_id, event.jobstore)
-        if job is None:
-            return None
         named = getattr(job.func, MARK, None)
         target = named if isinstance(named, str) and named else handle(job.name) if c.options.heartbeats == "all" else None
         if not target:
@@ -81,13 +81,14 @@ def setup(scheduler: Any, client: Client | None = None) -> None:
         if error is not None:
             options["output"] = f"{type(error).__qualname__}: {describe(error)}"
             if isinstance(error, Exception):
-                options["event_id"] = c._capture(error, None, {"mechanism": "job", "handled": False}) or None
+                options["event_id"] = getattr(error, EVENT, "") or c._capture(error, None, JOB) or None
         c.check_in(target, "ok" if event.code == EVENT_JOB_EXECUTED else "fail", options)
 
     def submitted(c: Client, event: Any) -> None:
         # The job is looked up outside the lock: a finish arriving from the executor must never wait on the job stores,
         # which a scheduler shutting down holds until its executors are done.
-        found = plan(c, event)
+        job = scheduler.get_job(event.job_id, event.jobstore)
+        found = None if job is None else plan(c, job)
         for at in event.scheduled_run_times:
             key = (event.job_id, at)
             run = str(uuid.uuid4())
@@ -124,9 +125,17 @@ def setup(scheduler: Any, client: Client | None = None) -> None:
     # Not EVENT_JOB_MISSED: a missed run was never submitted, so it would wait in runs for a start that never comes.
     scheduler.add_listener(on_event, EVENT_JOB_SUBMITTED | EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
 
+    def reports(job: Any) -> bool:
+        try:
+            from . import _ensure
+
+            return plan(client or _ensure(), job) is not None
+        except Exception:
+            return False
+
     def wrap(executor: Any) -> None:
         submit = executor.submit_job
-        executor.submit_job = lambda job, run_times: submit(_in_unit(client, job), run_times)
+        executor.submit_job = lambda job, run_times: submit(_in_unit(client, job, reports(job)), run_times)
 
     # APScheduler has no hook inside a run, so each executor is handed a copy of the job whose function starts the unit.
     with scheduler._executors_lock:
@@ -135,8 +144,9 @@ def setup(scheduler: Any, client: Client | None = None) -> None:
     scheduler.add_listener(lambda event: wrap(scheduler._executors[event.alias]), EVENT_EXECUTOR_ADDED)
 
 
-def _in_unit(client: Client | None, job: Any) -> Any:
-    """A copy of job whose function runs as a unit of work of its own; a process pool's copy runs the bare function."""
+def _in_unit(client: Client | None, job: Any, reports: bool) -> Any:
+    """A copy of job whose function runs as a unit of work of its own, in which the error of a job that checks in is
+    captured; a process pool's copy runs the bare function."""
     from apscheduler.util import iscoroutinefunction_partial
 
     func = job.func
@@ -152,7 +162,12 @@ def _in_unit(client: Client | None, job: Any) -> Any:
 
     def end(unit: Unit | None, error: BaseException | None) -> None:
         try:
-            if unit is not None:
+            if unit is None:
+                return
+            try:
+                if reports and isinstance(error, Exception):
+                    setattr(error, EVENT, unit.client._capture(error, None, JOB))
+            finally:
                 unit.finish(error)
         except Exception:
             pass
