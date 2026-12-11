@@ -772,6 +772,7 @@ def test_a_sender_started_inside_a_request_carries_no_scope() -> None:
     c.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot remove a working directory in use")
 def test_tasalio_imports_and_reports_from_a_deleted_working_directory() -> None:
     result = run_python("""
         import os, tempfile
@@ -795,6 +796,7 @@ def test_an_exceptiongroup_backport_group_is_followed() -> None:
     assert [e["type"] for e in _errors.exceptions(group)] == ["ExceptionGroup", "KeyError"]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="a task's context is readable from Python 3.12")
 def test_an_asyncio_task_error_is_reported_in_the_task_s_scope() -> None:
     import gc
 
