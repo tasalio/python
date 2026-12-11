@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 USER_AGENT = "tasalio-python/" + VERSION
 
 Transport = Callable[[str, str, bytes, Mapping[str, str], float], "tuple[int, Mapping[str, str], bytes]"]
