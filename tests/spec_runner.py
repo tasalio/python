@@ -440,7 +440,7 @@ class Run:
         if do in ("request", "requestThatThrows"):
             return await self.request(client, step, args)
         if do == "hostFetch":
-            self.host_fetch(args[0])
+            self.host_fetch(args[0], args[1] if len(args) > 1 else {})
             return None
         if do == "close" and step.get("await") is False:
             thread = threading.Thread(target=lambda: self.closing.__setitem__("result", client.close()))
@@ -544,14 +544,16 @@ class Run:
         except Exception as error:
             assert error is failure
 
-    def host_fetch(self, url: str) -> None:
+    def host_fetch(self, url: str, sent: dict[str, str]) -> None:
         parts = urllib.parse.urlsplit(url)
         connection = http.client.HTTPSConnection(parts.hostname or "", parts.port or 443)
         sock = FakeSocket()
         connection.sock = sock  # type: ignore[assignment]
-        connection.request("GET", parts.path or "/")
+        connection.request("GET", parts.path or "/", headers=sent)
         connection.getresponse().read()
         head = sock.sent.split(b"\r\n\r\n")[0].decode().split("\r\n")[1:]
+        names = [line.split(":", 1)[0].lower() for line in head]
+        assert len(names) == len(set(names)), f"a header was sent twice: {head}"
         headers = {line.split(":", 1)[0].lower(): line.split(":", 1)[1].strip() for line in head}
         self.host_requests.append({"url": url, "headers": headers})
 

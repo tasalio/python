@@ -75,3 +75,30 @@ def test_otel_span_urls_are_reduced() -> None:
         '{"http.target": "/reset/*", "http.url": "https://x.test/reset/*", "url.full": "https://x.test/reset/*", '
         '"url.path": "/reset/*", "url.query": "token=[Filtered]&card=[Filtered]"}'
     )
+
+
+def test_otel_spans_pass_before_send_span_and_redaction() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    code = textwrap.dedent("""
+        import gzip, json, tasalio, tasalio.otel
+        from opentelemetry import trace
+        sent = []
+        def transport(method, url, body, headers, timeout):
+            if headers.get("Content-Encoding") == "gzip": body = gzip.decompress(body)
+            sent.append((url, json.loads(body) if body else None))
+            return 202, {}, b'{"received":1,"rejected":0,"errors":[]}'
+        def hook(span):
+            return None if span["name"] == "drop" else {**span, "name": span["name"] + " password=hunter22"}
+        c = tasalio.init(key="tsl_sk_x", host="https://h", transport=transport, default_integrations=False, integrations=[], before_send_span=hook)
+        assert tasalio.otel.setup(instrument=False)
+        tracer = trace.get_tracer("app")
+        with tracer.start_as_current_span("keep"):
+            pass
+        with tracer.start_as_current_span("drop"):
+            pass
+        c.flush()
+        print(json.dumps([s["name"] for u, b in sent if u.endswith("/v1/traces") for rs in b["resourceSpans"] for ss in rs["scopeSpans"] for s in ss["spans"]]))
+    """)
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == '["keep password=[Filtered]"]'

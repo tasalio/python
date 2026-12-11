@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.5.1",
+  "spec": "1.6.0",
   "lib": "tasalio-python",
   "runtimes": [
     "server"
@@ -11,7 +11,8 @@
     "otlp",
     "heartbeats",
     "config",
-    "scheduler"
+    "scheduler",
+    "propagation"
   ],
   "skipped": {
     "V8 / Chrome": "JavaScript Error.stack strings; Python builds frames from traceback objects, so there is no stack text to parse",

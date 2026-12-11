@@ -558,6 +558,20 @@ def test_serverless_gives_each_call_its_own_scope() -> None:
     assert [e["name"] for e in recorder.items("/v1/batch")] == ["async"]
 
 
+def test_serverless_continues_the_trace_and_identity_of_the_event_headers() -> None:
+    recorder = Recorder()
+    use(client(recorder, flush_interval_ms=600_000))
+
+    @tasalio.serverless
+    def handler(event: dict[str, Any], context: Any) -> None:
+        tasalio.track("invoked")
+
+    handler({"headers": {"traceparent": "00-0-0-00"}, "multiValueHeaders": {"Traceparent": [f"00-{'a' * 32}-{'b' * 16}-01"]},
+             "cookies": ["a=1", "tsl_did=d7", "tsl_ses=s7.1.2"]}, None)
+    event = recorder.items("/v1/batch")[0]
+    assert (event["trace_id"], event["device_id"], event["session_id"]) == ("a" * 32, "d7", "s7")
+
+
 def test_celery_expected_failures_are_not_errors() -> None:
     celery = pytest.importorskip("celery")
     import tasalio.celery
@@ -717,3 +731,62 @@ def test_gevent_worker_forked_from_a_preloaded_master() -> None:
         print("child", os.waitstatus_to_exitcode(status))
     """)
     assert "child 0" in result.stdout, result.stdout + result.stderr
+
+
+def test_an_otlp_403_holds_logs_for_an_hour_and_stops_nothing() -> None:
+    recorder = Recorder()
+    answers = [(403, {}, b"")]
+
+    def transport(*args: Any) -> Any:
+        path = args[1].split("://", 1)[1].split("/", 1)[1]
+        return answers.pop() if path == "v1/logs" and answers else recorder(*args)
+
+    c = tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=transport, default_integrations=False)
+    clock = [0.0]
+    c._dispatcher.now = lambda: clock[0]  # type: ignore[method-assign]
+    c.logger.info("first")
+    c.track("still_sent")
+    c.flush()
+    c.logger.info("second")
+    c.flush()
+    assert recorder.items("/v1/logs") == [] and [e["name"] for e in recorder.items("/v1/batch")] == ["still_sent"]
+    clock[0] = 3601.0
+    assert c.flush()
+    assert [r["body"]["stringValue"] for r in recorder.items("/v1/logs")] == ["first", "second"]
+
+
+def test_remote_config_restores_the_code_s_own_values_never_above_them() -> None:
+    c = client(Recorder(), event_sample_rate=0.5)
+    c._apply_config({"enabled": False})
+    assert not c._active
+    c._apply_config({"services": {"logs": False}, "event_sample_rate": 0.1, "error_sample_rate": 0.2})
+    assert c._active and not c.products["logs"] and c.rates["events"] == 0.1 and c.rates["errors"] == 0.2
+    c._apply_config({"event_sample_rate": 1.0})
+    assert c.products["logs"] and c.rates["events"] == 0.5 and c.rates["errors"] == 1.0
+    c.logger.info("back")
+    assert c.flush() and c._dispatcher.paused == set()
+
+
+def test_a_worker_draining_after_each_job_sends_a_lone_report_once_a_minute() -> None:
+    recorder = Recorder()
+    c = client(recorder, event_sample_rate=0.0)
+    for _ in range(3):
+        c.track("sampled_out")
+        c._flush_job()
+    assert recorder.paths().count("/v1/batch") == 1
+    assert c.flush() and recorder.paths().count("/v1/batch") == 2
+
+
+
+def test_exit_closes_every_client_within_one_deadline() -> None:
+    result = run_python("""
+        import time, tasalio
+        def hang(method, url, body, headers, timeout):
+            time.sleep(timeout)
+            return 0, {}, b""
+        for _ in range(3):
+            tasalio.Client(key="tsl_sk_test", host="https://ingest.test", transport=hang, shutdown_timeout_ms=300).track("pending")
+        print(time.monotonic())
+    """)
+    started = float(result.stdout.strip())
+    assert result.returncode == 0 and time.monotonic() - started < 0.75, result.stderr

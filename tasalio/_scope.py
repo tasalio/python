@@ -263,7 +263,7 @@ def header(headers: object, name: str) -> str | None:
             if isinstance(key, str) and key.lower().replace("_", "-") in (name, f"http-{name}"):
                 value = headers[key]
                 if isinstance(value, (list, tuple)):
-                    value = next((v for v in value if isinstance(v, str)), None)
+                    value = ("; " if name == "cookie" else ",").join(v for v in value if isinstance(v, str)) or None
                 if isinstance(value, bytes):
                     value = value.decode("latin-1")
                 return value if isinstance(value, str) else None
@@ -322,3 +322,9 @@ def baggage(scope: Scope) -> str:
     if scope.session_id:
         parts.append("tasalio.session_id=" + urllib.parse.quote(scope.session_id, safe=""))
     return ",".join(parts)
+
+
+def merge_baggage(app: str, ours: str) -> str:
+    """The app's baggage members with the SDK's own in place of any tasalio.* ones it carried."""
+    kept = [m.strip() for m in app.split(",") if m.strip() and not m.split("=", 1)[0].strip().startswith("tasalio.")]
+    return ",".join([*kept, ours])

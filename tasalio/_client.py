@@ -43,7 +43,7 @@ from ._scope import (
 )
 from ._transport import ERRORS, EVENTS, LOGS, MAX_PINGS, SPANS, USER_AGENT, VERSION, Dispatcher, Entry, HttpTransport, Ping, Stream, otlp_attributes, sending
 
-SPEC = "1.5.0"
+SPEC = "1.6.0"
 LEVELS = {
     "trace": 1, "debug": 5, "info": 9, "notice": 10, "warn": 13, "warning": 13, "error": 17, "critical": 18, "alert": 19,
     "emergency": 21, "fatal": 21, "off": 1000,
@@ -53,7 +53,7 @@ IDENTITY_ATTRIBUTES = frozenset(("user.id", "device.id", "session.id"))
 LONG_ATTRIBUTES = dict.fromkeys(("exception.stacktrace", "db.query.text", "db.statement"), 16384)
 MAX_ATTRIBUTES = 128
 MAX_BODY_BYTES = 32768
-EVENT_FIELDS = frozenset(("name", "event_id", "timestamp", "user_id", "device_id", "session_id"))
+EVENT_FIELDS = frozenset(("name", "event_id", "timestamp", "user_id", "device_id", "session_id", "trace_id", "span_id"))
 # contracts/bot-user-agents.json, lowercased.
 BOTS = (
     "googlebot", "bingbot", "ahrefsbot", "semrushbot", "yandexbot", "duckduckbot", "baiduspider", "facebookexternalhit",
@@ -223,6 +223,7 @@ class Client:
         self._unsampled = False
         self._close_result: bool | None = None
         self._close_lock = threading.Lock()
+        self._capture_lock = threading.Lock()
         self._sender_lock = threading.RLock()
         self._wake: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -247,7 +248,6 @@ class Client:
         self._runs: dict[str, tuple[str, float]] = {}
         self._config_loaded = threading.Event()
         self._config_expires = 0.0
-        self._next_report = 0.0
         try:
             self._setup(options, kwargs)
         except Exception as error:
@@ -284,6 +284,7 @@ class Client:
             self._say("warn", "public_key", "the public key tsl_pk_ sends errors and events only; logs and traces need the secret key tsl_sk_ and stay off")
             self.products["logs"] = self.products["traces"] = False
         self.rates = {"errors": opts.error_sample_rate, "events": opts.event_sample_rate, "traces": opts.traces_sample_rate}
+        self._own_products, self._own_rates = dict(self.products), dict(self.rates)
         self.service = opts.service or os.environ.get("OTEL_SERVICE_NAME") or os.path.basename(os.getcwd()) or "python"
         context: dict[str, Any] = {
             "$lib": "tasalio-python", "$lib_version": VERSION, "$spec": SPEC, "environment": opts.environment,
@@ -379,6 +380,7 @@ class Client:
             sending.reset(token)
 
     def _count(self, reason: str, category: str) -> None:
+        self._check_fork()
         self._dispatcher.count(reason, category)
         self._say("debug", f"drop:{reason}:{category}", f"dropped one {category} ({reason})")
 
@@ -402,6 +404,7 @@ class Client:
             self._pid = os.getpid()
             self._sender_lock = threading.RLock()
             self._close_lock = threading.Lock()
+            self._capture_lock = threading.Lock()
             self._wake = None
             self._thread = None
             self._beats = {}
@@ -419,7 +422,8 @@ class Client:
                 self._wake = self._wake or threading.Event()
                 thread = threading.Thread(target=self._run, args=(self._wake,), name="tasalio-sender", daemon=True)
                 try:
-                    thread.start()
+                    # Started outside the app's context, so the sender never carries the scope of the request that woke it.
+                    contextvars.Context().run(thread.start)
                 except RuntimeError as error:
                     self._say("debug", "sender", f"the sender could not start ({error}); what is queued goes at flush or close")
                     return
@@ -443,8 +447,7 @@ class Client:
     def _send_due(self) -> None:
         d = self._dispatcher
         now = time.monotonic()
-        if d.pending() or (d.reports and now >= self._next_report):
-            self._next_report = now + 60
+        if d.pending() or (d.reports and now >= d.next_report):
             d.drain(now + self.options.shutdown_timeout_ms / 1000)
 
     def _load_config(self) -> None:
@@ -479,16 +482,22 @@ class Client:
         if body.get("enabled") is False:
             self._turn_off()
             return
-        services = body.get("services")
-        if isinstance(services, dict):
-            for product, stream in (("errors", ERRORS), ("events", EVENTS), ("logs", LOGS), ("traces", SPANS)):
-                if services.get(product) is False:
-                    self.products[product] = False
-                    self._dispatcher.off.add(stream)
+        # Each config replaces the last: what it no longer turns down goes back to the code's own value, never above it.
+        self._active = not self._closed
+        given = body.get("services")
+        services: dict[str, Any] = given if isinstance(given, dict) else {}
+        paused = set()
+        for product, stream in (("errors", ERRORS), ("events", EVENTS), ("logs", LOGS), ("traces", SPANS)):
+            self.products[product] = self._own_products[product] and services.get(product) is not False
+            if not self.products[product]:
+                paused.add(stream)
+        self._dispatcher.paused = paused
         for product, name in (("errors", "error_sample_rate"), ("events", "event_sample_rate"), ("traces", "traces_sample_rate")):
-            value = body.get(name)
+            value, own = body.get(name), self._own_rates[product]
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1:
-                self.rates[product] = min(self.rates[product], value) if name in self._explicit else float(value)
+                self.rates[product] = min(own, value) if name in self._explicit else float(value)
+            else:
+                self.rates[product] = own
 
     def _turn_off(self) -> None:
         self._active = False
@@ -703,17 +712,22 @@ class Client:
             return fn()
 
     def _end_span(self, span: Span) -> None:
-        if not span.recording or not self._active:
+        if span.recording:
+            self._send_span({
+                "name": span.name, "trace_id": span.trace_id, "span_id": span.span_id, "parent_span_id": span.parent_id, "kind": span.kind,
+                "start_time_unix_nano": span.start_ns, "end_time_unix_nano": span.end_ns, "attributes": span.attributes, "error": span.error,
+            }, self._identity_attributes(span.scope))
+
+    def _send_span(self, span: dict[str, Any], identity: Mapping[str, str]) -> None:
+        """Every span, the SDK's own and OpenTelemetry's: before_send_span, then redaction, then the queue."""
+        if not self._active or not self.products["traces"]:
             return
         hook = None if self._hooking.get() else self.options.before_send_span
         norm = self._attr_norm if hook is None else self._attr_raw
-        attributes = norm.props(span.attributes if hook else reduce_span_urls(span.attributes), MAX_ATTRIBUTES - 3)
-        attributes.update(self._identity_attributes(span.scope))
-        readable: dict[str, Any] = {
-            "name": norm.text(span.name, 512), "trace_id": span.trace_id, "span_id": span.span_id, "parent_span_id": span.parent_id,
-            "kind": span.kind, "start_time_unix_nano": span.start_ns, "end_time_unix_nano": span.end_ns,
-            "attributes": attributes, "error": norm.text(span.error, 1024) if span.error else None,
-        }
+        attributes = norm.props(span["attributes"] if hook else reduce_span_urls(span["attributes"]), MAX_ATTRIBUTES - 3)
+        attributes.update(identity)
+        error = span["error"]
+        readable = {**span, "name": norm.text(span["name"], 512), "attributes": attributes, "error": None if error is None else norm.text(error, 1024)}
         if hook is not None:
             result = self._hook(hook, readable, "span")
             if result is None:
@@ -723,11 +737,12 @@ class Client:
                 if readable.get(key) is not None:
                     readable[key] = self._scrub.text(readable[key] if isinstance(readable[key], str) else label(readable[key]), limit)
             readable["attributes"] = self._attr_norm.props(reduce_span_urls(readable.get("attributes")), MAX_ATTRIBUTES)
+        error = readable.get("error")
         otlp: dict[str, Any] = {
             "traceId": readable["trace_id"], "spanId": readable["span_id"], "name": readable["name"], "kind": readable["kind"],
             "startTimeUnixNano": str(readable["start_time_unix_nano"]), "endTimeUnixNano": str(readable["end_time_unix_nano"]),
             "attributes": otlp_attributes(readable["attributes"]),
-            "status": {"code": 2, "message": readable["error"]} if readable.get("error") else {"code": 0},
+            "status": {"code": 0} if error is None else {"code": 2, **({"message": error} if error else {})},
         }
         if readable.get("parent_span_id"):
             otlp["parentSpanId"] = readable["parent_span_id"]
@@ -833,10 +848,12 @@ class Client:
             return ""
         opts: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
         if error is not None:
-            if getattr(error, "__tasalio_seen__", False):
+            # Per client: each one reports an error once, sampled out included, so a second capture never rolls again.
+            seen = getattr(error, "__tasalio_seen__", None)
+            if isinstance(seen, set) and id(self) in seen:
                 return ""
             try:
-                error.__tasalio_seen__ = True  # type: ignore[attr-defined]
+                error.__tasalio_seen__ = {*(seen if isinstance(seen, set) else ()), id(self)}  # type: ignore[attr-defined]
             except Exception:
                 pass
         scope = self._scope()
@@ -851,8 +868,7 @@ class Client:
             while thrown.tb_next is not None:
                 thrown = thrown.tb_next
             shape = (type(error).__qualname__, _errors.describe(error), thrown.tb_frame.f_code.co_filename, thrown.tb_lineno, user, device)
-            if self._recent.get(shape, 0.0) > now:
-                self._count("deduplicated", "error")
+            if self._repeat(shape, now, mark=False):
                 return ""
         if error is not None:
             chain = _errors.exceptions(error, lines)
@@ -869,13 +885,7 @@ class Client:
         if shape is None:
             top = chain[0]["stack"][-1] if chain[0]["stack"] else {}
             shape = (kind, text, top.get("file"), top.get("line"), user, device)
-            if self._recent.get(shape, 0.0) > now:
-                self._count("deduplicated", "error")
-                return ""
-        if len(self._recent) > 1000:
-            self._recent = {k: v for k, v in self._recent.items() if v > now}
-        self._recent[shape] = now + 1.0
-        if not self._valve(shape[:4], now):
+        if self._repeat(shape, now, mark=True) or not self._valve(shape[:4], now):
             return ""
         level = level if level in ERROR_LEVELS else opts.get("level")
         context_block = dict(scope.context)
@@ -924,17 +934,32 @@ class Client:
             return ""
         return str(admitted.get("event_id") or "")
 
+    def _repeat(self, shape: tuple[Any, ...], now: float, mark: bool) -> bool:
+        """The same error from the same place within a second is counted once, across threads."""
+        self._check_fork()
+        with self._capture_lock:
+            if self._recent.get(shape, 0.0) <= now:
+                if mark:
+                    if len(self._recent) > 1000:
+                        self._recent = {k: v for k, v in self._recent.items() if v > now}
+                    self._recent[shape] = now + 1.0
+                return False
+        self._count("deduplicated", "error")
+        return True
+
     def _valve(self, shape: tuple[Any, ...], now: float) -> bool:
         """max_errors_per_minute of one error shape, for the 50 shapes seen last: a storm is counted, not sent."""
-        shapes = self._shapes
-        window = shapes.pop(shape, None)
-        if window is None or now - window[0] >= 60:
-            window = [now, 0]
-        shapes[shape] = window
-        if len(shapes) > 50:
-            shapes.popitem(last=False)
-        window[1] += 1
-        if window[1] <= self.options.max_errors_per_minute:
+        with self._capture_lock:
+            shapes = self._shapes
+            window = shapes.pop(shape, None)
+            if window is None or now - window[0] >= 60:
+                window = [now, 0]
+            shapes[shape] = window
+            if len(shapes) > 50:
+                shapes.popitem(last=False)
+            window[1] += 1
+            within = window[1] <= self.options.max_errors_per_minute
+        if within:
             return True
         self._say("warn", "error_valve", f"one error is thrown more than {self.options.max_errors_per_minute} times a minute; the rest are counted, not sent")
         self._count("ratelimit", "error")
@@ -1040,7 +1065,8 @@ class Client:
             payload = dict(list(payload.items())[:room])
         item: dict[str, Any] = {"name": truncate(name, 255), "event_id": self._event_id(opts) if opts else str(uuid.uuid4()),
                                 "timestamp": self._timestamp(opts) if opts else iso_now()}
-        for key, value in (("user_id", user), ("device_id", device), ("session_id", session)):
+        trace_id, span_id = self._trace_ids(scope)
+        for key, value in (("user_id", user), ("device_id", device), ("session_id", session), ("trace_id", trace_id), ("span_id", span_id)):
             if value:
                 item[key] = value
         item["payload"] = payload
@@ -1220,7 +1246,7 @@ class Client:
         if self._log_tokens >= 0:
             return True
         self._log_tokens = 0.0
-        self._dispatcher.count("ratelimit", "log")
+        self._count("ratelimit", "log")
         self._say("warn", "log_valve", f"more than {rate} log lines a second; the newest are counted, not sent (max_logs_per_second)")
         return False
 
@@ -1288,7 +1314,7 @@ class Client:
             self._say("warn", "check_in:full", f"a check-in ({status}) was dropped: {MAX_PINGS} are already waiting to be sent")
 
     def with_heartbeat(self, handle: str, fn: Callable[[], Any], options: object = None) -> Any:
-        """Sends start, runs fn in a scope of its own, then ok, or fail with the error's type and message. Returns what fn returns."""
+        """Sends start, runs fn in a copy of the current scope, then ok, or fail with the error's type and message. Returns what fn returns."""
         if not callable(fn):
             self._say("warn", "with_heartbeat", "with_heartbeat needs a callable; nothing was run")
             return None
@@ -1317,10 +1343,12 @@ class Client:
         run = str(uuid.uuid4())
         tokens = None
         try:
-            scope = self._fresh({})
+            scope = self._scope().copy()
+            if scope.trace_id is None:
+                scope.trace_id, scope.span_id = secrets.token_hex(16), secrets.token_hex(8)
             if isinstance(handle, str) and not TOKEN.fullmatch(handle):
                 scope.set_tags({"heartbeat.handle": handle, "heartbeat.run_id": run})
-            tokens = self._enter(scope, keep_span=False)
+            tokens = self._enter(scope, keep_span=True)
             self._runs[run] = (handle, time.monotonic())
             self.check_in(handle, "start", {"run_id": run, "monitor": options.get("monitor") if isinstance(options, Mapping) else None})
         except Exception as error:

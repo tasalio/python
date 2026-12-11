@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import builtins
+import importlib
+import importlib.util
 import linecache
 import os
 import re
@@ -23,8 +25,17 @@ _SDK_DIR = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
 _NOT_APP = tuple({os.path.normcase(os.path.abspath(p)) + os.sep for p in (sysconfig.get_paths().get("stdlib"), sysconfig.get_paths().get("platstdlib")) if p}
                  | {_SDK_DIR + os.sep})
 _DEPENDENCIES = re.compile(r"[\\/](?:dist|site)-packages[\\/]", re.IGNORECASE)
-_CWD = os.getcwd()
-_GROUP: Any = getattr(builtins, "BaseExceptionGroup", ())
+
+
+def _group_type() -> Any:
+    # Python 3.10 has no exception groups of its own; anyio and trio raise the exceptiongroup backport's.
+    found = getattr(builtins, "BaseExceptionGroup", None)
+    if found is None and importlib.util.find_spec("exceptiongroup") is not None:
+        found = importlib.import_module("exceptiongroup").BaseExceptionGroup
+    return found or ()
+
+
+_GROUP: Any = _group_type()
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_LINE_BYTES = 256
 
@@ -36,9 +47,11 @@ def in_app(path: str) -> bool:
 
 
 def _file(path: str) -> str:
-    if path.startswith(_CWD + os.sep):
-        return path[len(_CWD) + 1:]
-    return path
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return path
+    return path[len(cwd) + 1:] if path.startswith(cwd + os.sep) else path
 
 
 def _source(path: str, module_globals: dict[str, Any]) -> list[str]:

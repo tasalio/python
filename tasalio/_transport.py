@@ -110,6 +110,9 @@ def decide(status: int, body: Any, headers: Mapping[str, str], otlp: bool = Fals
         return Decision("drop", code="ok")
     if status == 400:
         return Decision("degrade" if "gzip" in code.lower() else "drop", code=code)
+    if status == 403 and otlp:
+        # OTLP's 403 is a cap, a full disk or a key without the otlp scope: each ends or costs nothing to ask again.
+        return Decision("hold", MAX_HOLD, code)
     if status in (401, 403):
         # Only ingest's own refusal stops sending: a proxy's 403 says nothing about the key.
         return Decision("shutdown", code=code) if payload.get("error") else Decision("retry", NETWORK_HOLD, code, network=True)
@@ -329,6 +332,7 @@ class Dispatcher:
         self.gzip = True
         self.stopped = False
         self.off: set[Stream] = set()
+        self.paused: set[Stream] = set()
         self.dead: set[str] = set()
         self.refused: set[str] = set()
         # The heartbeat schedule's clock and its waits, which a test moves by hand.
@@ -336,6 +340,7 @@ class Dispatcher:
         self.sleep = time.sleep
         self.overhead: dict[str, float] = {}
         self.next_overhead = 0.0
+        self.next_report = 0.0
         self.reset()
 
     def reset(self) -> None:
@@ -354,10 +359,12 @@ class Dispatcher:
         self.resource = json.dumps({"attributes": otlp_attributes({**self._resource, "process.pid": os.getpid()})}, separators=(",", ":"))
 
     def count(self, reason: str, category: str, n: int = 1) -> None:
-        self.reports[(reason, category)] += n
+        with self.lock:
+            self.reports[(reason, category)] += n
 
     def measure(self, name: str, value: float) -> None:
-        self.overhead[name] = self.overhead.get(name, 0) + value
+        with self.lock:
+            self.overhead[name] = self.overhead.get(name, 0) + value
 
     def pending(self) -> int:
         return sum(len(q) for q in self.queues.values()) + len(self.pings)
@@ -380,7 +387,7 @@ class Dispatcher:
 
     def enqueue(self, stream: Stream, entry: Entry) -> bool:
         with self.lock:
-            if self.stopped or stream in self.off:
+            if self.stopped or stream in self.off or stream in self.paused:
                 return False
             queues = self.queues
             queue = queues[stream]
@@ -446,7 +453,10 @@ class Dispatcher:
             pinged = self._drain_pings(deadline)
             for stream in (EVENTS, LOGS, SPANS):
                 reported |= self._drain_stream(stream, owed, deadline, asked)
-            if self.reports and not reported and not self.stopped and not self.held(EVENTS):
+            now = time.monotonic()
+            # A report alone goes at most once a minute, unless the app flushes: a worker drains after every job.
+            if self.reports and not reported and not self.stopped and not self.held(EVENTS) and (asked or now >= self.next_report):
+                self.next_report = now + 60
                 self._send_report(deadline)
             return pinged and not self.stopped and all(e.state == ACCEPTED for e in owed.values())
         finally:
@@ -704,22 +714,26 @@ class Dispatcher:
         parts.append(f'"context":{self.context}')
         at = time.time()
         parts.append(f'"sent_at":"{time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at))}.{int(at * 1000) % 1000:03d}Z"')
-        taken = Counter(self.reports)
         now = time.monotonic()
-        if taken or now >= self.next_overhead:
+        with self.lock:
+            taken = Counter(self.reports)
+            overhead = self.overhead if taken or now >= self.next_overhead else None
+            if overhead is not None:
+                self.overhead = {}
+        if overhead is not None:
             # What the SDK cost its host since the last report, at most once a minute.
             self.next_overhead = now + 60
-            report: dict[str, Any] = {"overhead": {k: round(v, 3) for k, v in self.overhead.items()}}
-            self.overhead = {}
+            report: dict[str, Any] = {"overhead": {k: round(v, 3) for k, v in overhead.items()}}
             if taken:
                 report["discarded"] = [{"reason": r, "category": c, "quantity": n} for (r, c), n in taken.items()]
             parts.append('"client_report":' + json.dumps(report, separators=(",", ":")))
         return ("{" + ",".join(parts) + "}").encode("utf-8", "replace"), taken
 
     def _commit(self, taken: Counter[tuple[str, str]]) -> None:
-        self.reports.subtract(taken)
-        for key in [k for k, n in self.reports.items() if n <= 0]:
-            del self.reports[key]
+        with self.lock:
+            self.reports.subtract(taken)
+            for key in [k for k, n in self.reports.items() if n <= 0]:
+                del self.reports[key]
 
     def _send_report(self, deadline: float) -> None:
         body, taken = self._build(EVENTS, [])

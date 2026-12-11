@@ -156,3 +156,9 @@ def test_stacks(case: dict[str, Any]) -> None:
 
 def test_spec_copy_is_vendored() -> None:
     assert (FIXTURES.parent / "VERSION").read_text().strip() == MANIFEST["spec"]
+
+
+def test_spec_constant_is_the_vendored_version() -> None:
+    from tasalio._client import SPEC
+
+    assert (FIXTURES.parent / "VERSION").read_text().strip() == SPEC

@@ -21,7 +21,7 @@ PATTERNS: tuple[dict[str, str], ...] = (
     {"name": "pem_private_key", "flags": "", "replace": "[Filtered]",
      "pattern": r"-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----|[\s\S]*$)"},
     {"name": "url_userinfo", "flags": "", "replace": "$1[Filtered]@",
-     "pattern": r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"},
+     "pattern": r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]*:[^/\s?#]*@"},
     {"name": "query_secret", "flags": "i", "replace": "$1[Filtered]",
      "pattern": r"([?&#;][^=&#\s]*(?:token|passw|pwd|secret|api[_-]?key|access[_-]?key|signature|credential|auth)[^=&#\s]*=|[?&#;](?:sig|key|code)=)"
                 r'''[^&#\s"'<>]+'''},
@@ -56,7 +56,8 @@ LINEAR: dict[str, dict[str, str]] = {
 
 
 def _credential(found: re.Match[str], shift: int) -> bool:
-    return any(c.isdigit() or c in "._~+/=-" for c in found.group(2 + shift))
+    token = found.group(2 + shift)
+    return any(c.isdigit() or c in "._~+/=-" for c in token) or (any(c.isupper() for c in token[1:]) and any(c.islower() for c in token))
 
 
 def _luhn(found: re.Match[str], shift: int) -> bool:
@@ -95,7 +96,7 @@ def _compile(spec: Mapping[str, str]) -> Callable[[str], str]:
 
 SCRUBS = tuple(_compile(spec) for spec in PATTERNS)
 _PEM, _USERINFO, _QUERY, _ASSIGNED, _JWT, _VENDOR, _AUTH, _CARD, _IBAN = SCRUBS
-_TRIGGER = re.compile(r"[0-9=:_.~+/\-]|A(?:KIA|SIA|Iza)")
+_TRIGGER = re.compile(r"[0-9=:_.~+/\-]|A(?:KIA|SIA|Iza)|(?i:bearer|basic)")
 _DIGIT = re.compile("[0-9]")
 
 

@@ -177,6 +177,7 @@ A job whose function is marked checks in start, then ok, or fail with the error,
 reported with mechanism `job`. Its cron or interval trigger is sent as the heartbeat's schedule.
 With `heartbeats="all"` (`TASALIO_HEARTBEATS=all`) every cron or interval job checks in, named after
 the job. A job that runs more often than once a minute never checks in, with a warning.
+Each run is a unit of work of its own, with a fresh trace.
 
 ## Logs
 
@@ -251,7 +252,8 @@ clients yourself.
 def handler(event, context): ...
 ```
 
-Each call runs in a fresh scope, errors are captured, and everything queued is sent before the handler
+Each call runs in a fresh scope that continues the trace, device and session of the event's `traceparent`,
+`baggage` and cookies (API Gateway, function URL and load balancer events), errors are captured, and everything queued is sent before the handler
 returns (async handlers flush off the event loop). Work that ends with `os._exit` or in a
 `multiprocessing` child: call `tasalio.flush()` at its end.
 

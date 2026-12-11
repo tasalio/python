@@ -4,6 +4,7 @@ An exception an exception handler turns into a 5xx answer, HTTPException(500) in
 """
 from __future__ import annotations
 
+import functools
 import inspect
 from typing import Any
 
@@ -33,15 +34,28 @@ class TasalioMiddleware(_AsgiMiddleware):
 
 
 def _watch(handler: Any) -> Any:
-    async def watched(request: Any, error: Exception) -> Any:
-        response = handler(request, error)
-        if inspect.isawaitable(response):
-            response = await response
+    def check(response: Any, error: Exception) -> Any:
         if getattr(response, "status_code", 0) >= 500:
             _report(None, error)
         return response
 
-    return watched
+    if _is_async(handler):
+        async def watched(request: Any, error: Exception) -> Any:
+            return check(await handler(request, error), error)
+
+        return watched
+
+    # Starlette runs a plain function in its thread pool; the wrapper must stay one so it does.
+    def watched_sync(request: Any, error: Exception) -> Any:
+        return check(handler(request, error), error)
+
+    return watched_sync
+
+
+def _is_async(fn: Any) -> bool:
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(fn.__call__))
 
 
 def _patch() -> None:

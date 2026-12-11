@@ -10,7 +10,7 @@ import functools
 import inspect
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
 from ._client import SPEC, Client, Heartbeat, Logger
@@ -270,7 +270,8 @@ class monitor:  # noqa: N801
 
 
 def serverless(handler: F) -> F:
-    """Wraps a Lambda-style handler: each call gets a fresh scope, errors are captured, and what is queued is sent before it returns."""
+    """Wraps a Lambda-style handler: each call gets a fresh scope that continues the trace and identity of the event's
+    headers, errors are captured, and what is queued is sent before it returns."""
     if inspect.iscoroutinefunction(handler):
         @functools.wraps(handler)
         async def run_async(*args: Any, **kwargs: Any) -> Any:
@@ -283,7 +284,7 @@ def serverless(handler: F) -> F:
                 finally:
                     await asyncio.to_thread(flush)
 
-            return await enter_scope(call)
+            return await _in_scope(call, args)
 
         return run_async  # type: ignore[return-value]
 
@@ -298,9 +299,27 @@ def serverless(handler: F) -> F:
             finally:
                 flush()
 
-        return enter_scope(call)
+        return _in_scope(call, args)
 
     return run  # type: ignore[return-value]
+
+
+def _in_scope(fn: Callable[[], Any], args: tuple[Any, ...]) -> Any:
+    c = _current()
+    return c._run_in(fn, lambda: c._fresh(_event_headers(args[0] if args else None)), keep_span=False) if c else fn()
+
+
+def _event_headers(event: object) -> dict[str, Any]:
+    """An API Gateway, function URL or load balancer event's headers, with the cookies an HTTP API event keeps apart."""
+    if not isinstance(event, Mapping):
+        return {}
+    headers: dict[str, Any] = {}
+    for given in (event.get("headers"), event.get("multiValueHeaders")):
+        if isinstance(given, Mapping):
+            headers.update((str(name).lower(), value) for name, value in given.items())
+    if isinstance(event.get("cookies"), list):
+        headers["cookie"] = event["cookies"]
+    return headers
 
 
 class _Logger(Logger):

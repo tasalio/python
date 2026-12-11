@@ -50,7 +50,11 @@ class TasalioMiddleware:
             # A request already inside the middleware keeps its one unit, however many times the app was wrapped.
             if not client._active or "tasalio" in scope:
                 return None
-            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
+            headers: dict[str, str] = {}
+            for key, value in scope.get("headers") or ():
+                name, text = key.decode("latin-1").lower(), value.decode("latin-1")
+                # A proxy may split one header into several: cookies join with "; ", any other list with ",".
+                headers[name] = f"{headers[name]}{'; ' if name == 'cookie' else ','}{text}" if name in headers else text
             method = str(scope.get("method", "GET"))
             path = str(scope.get("root_path", "")) + str(scope.get("path", ""))
             server = scope.get("server") or ("", None)

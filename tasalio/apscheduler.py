@@ -8,7 +8,8 @@ A job reports to a heartbeat when its function names one:
 Each run sends a start, carrying the job's cron or interval trigger as the heartbeat's schedule, which creates the
 heartbeat or keeps it up to date, then ok, or fail with the error's type and message; the error is captured with
 mechanism "job". With heartbeats="all" in the client's options every job with a cron or interval trigger checks in too,
-named after the job. A job that runs more often than once a minute never checks in.
+named after the job. A job that runs more often than once a minute never checks in. Each run is a unit of work of its
+own, with a fresh trace.
 """
 from __future__ import annotations
 
@@ -19,9 +20,10 @@ import weakref
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from ._client import Client
+from ._client import Client, Unit
 from ._errors import describe
 from ._schedule import MINUTE, cron, handle
+from ._scope import INTERNAL
 
 __all__ = ["heartbeat", "setup"]
 
@@ -42,7 +44,7 @@ def heartbeat(name: str) -> Callable[[F], F]:
 
 
 def setup(scheduler: Any, client: Client | None = None) -> None:
-    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED
+    from apscheduler.events import EVENT_EXECUTOR_ADDED, EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_SUBMITTED
 
     if scheduler in _hooked:
         return
@@ -119,7 +121,68 @@ def setup(scheduler: Any, client: Client | None = None) -> None:
         except Exception:
             pass
 
-    scheduler.add_listener(on_event, EVENT_JOB_SUBMITTED | EVENT_JOB_EXECUTED | EVENT_JOB_ERROR | EVENT_JOB_MISSED)
+    # Not EVENT_JOB_MISSED: a missed run was never submitted, so it would wait in runs for a start that never comes.
+    scheduler.add_listener(on_event, EVENT_JOB_SUBMITTED | EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
+
+    def wrap(executor: Any) -> None:
+        submit = executor.submit_job
+        executor.submit_job = lambda job, run_times: submit(_in_unit(client, job), run_times)
+
+    # APScheduler has no hook inside a run, so each executor is handed a copy of the job whose function starts the unit.
+    with scheduler._executors_lock:
+        for executor in scheduler._executors.values():
+            wrap(executor)
+    scheduler.add_listener(lambda event: wrap(scheduler._executors[event.alias]), EVENT_EXECUTOR_ADDED)
+
+
+def _in_unit(client: Client | None, job: Any) -> Any:
+    """A copy of job whose function runs as a unit of work of its own; a process pool's copy runs the bare function."""
+    from apscheduler.util import iscoroutinefunction_partial
+
+    func = job.func
+
+    def begin() -> Unit | None:
+        try:
+            from . import _ensure
+
+            c = client or _ensure()
+            return c._begin({}, job.name, INTERNAL) if c._active else None
+        except Exception:
+            return None
+
+    def end(unit: Unit | None, error: BaseException | None) -> None:
+        try:
+            if unit is not None:
+                unit.finish(error)
+        except Exception:
+            pass
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        unit = begin()
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as error:
+            end(unit, error)
+            raise
+        end(unit, None)
+        return result
+
+    async def run_async(*args: Any, **kwargs: Any) -> Any:
+        unit = begin()
+        try:
+            result = await func(*args, **kwargs)
+        except BaseException as error:
+            end(unit, error)
+            raise
+        end(unit, None)
+        return result
+
+    copy = object.__new__(type(job))
+    for slot in type(job).__slots__:
+        if slot != "__weakref__" and hasattr(job, slot):
+            setattr(copy, slot, getattr(job, slot))
+    copy.func = run_async if iscoroutinefunction_partial(func) else run
+    return copy
 
 
 def _monitor(trigger: Any) -> tuple[dict[str, Any] | None, bool]:

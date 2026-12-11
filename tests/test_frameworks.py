@@ -1274,3 +1274,120 @@ def test_apscheduler_checks_in_every_job_when_asked(caplog: pytest.LogCaptureFix
     assert set(finishes) == set(starts)
     warnings = sorted(r.getMessage() for r in caplog.records if "more often than once a minute" in r.getMessage())
     assert len(warnings) == 2 and "'fast'" in warnings[0] and "'tick'" in warnings[1]
+
+
+def test_asgi_joins_a_header_a_proxy_split() -> None:
+    from tasalio.asgi import TasalioMiddleware
+
+    c = client(Recorder())
+    seen: list[tuple[str | None, str | None]] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        current = c.get_current_scope()
+        seen.append((current.device_id, current.session_id))
+
+    async def call(headers: list[tuple[bytes, bytes]]) -> None:
+        await TasalioMiddleware(app, c)({"type": "http", "method": "GET", "path": "/", "headers": headers}, None, None)
+
+    asyncio.run(call([(b"baggage", b"vendor=1"), (b"baggage", b"tasalio.device_id=d1,tasalio.session_id=s1")]))
+    asyncio.run(call([(b"cookie", b"a=1"), (b"cookie", b"tsl_did=d2; tsl_ses=s2.1.2")]))
+    assert seen == [("d1", "s1"), ("d2", "s2")]
+
+
+def test_a_sync_exception_handler_still_runs_in_the_thread_pool() -> None:
+    pytest.importorskip("fastapi")
+    import threading
+
+    from fastapi import FastAPI
+    from starlette.responses import PlainTextResponse
+    from starlette.testclient import TestClient
+
+    from tasalio.fastapi import TasalioMiddleware
+
+    recorder = Recorder()
+    use(client(recorder))
+    app = FastAPI()
+    app.add_middleware(TasalioMiddleware)
+    threads: list[str] = []
+
+    def handler(request: Any, error: Exception) -> PlainTextResponse:
+        threads.append(threading.current_thread().name)
+        return PlainTextResponse("down", status_code=503)
+
+    app.add_exception_handler(LookupError, handler)
+
+    @app.get("/boom")
+    async def boom() -> None:
+        threads.append(threading.current_thread().name)
+        raise LookupError("gone")
+
+    with TestClient(app) as web:
+        assert web.get("/boom").status_code == 503
+    loop, pool = threads
+    assert pool != loop
+    assert tasalio._client is not None and tasalio._client.flush()
+    assert [e["exceptions"][0]["value"] for e in recorder.items("/v1/errors")] == ["gone"]
+
+
+def test_apscheduler_a_missed_run_is_not_kept_for_a_later_one() -> None:
+    pytest.importorskip("apscheduler")
+    from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED, JobExecutionEvent, JobSubmissionEvent
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    import tasalio.apscheduler
+
+    recorder = Recorder()
+    c = client(recorder, heartbeats=True)
+    scheduler = BackgroundScheduler(timezone="UTC")
+    tasalio.apscheduler.setup(scheduler, c)
+    job = scheduler.add_job(tasalio.apscheduler.heartbeat("nightly")(aps_job), "cron", hour=3, args=["x"])
+    at = datetime.datetime(2026, 1, 1, 3, tzinfo=datetime.timezone.utc)
+    scheduler._dispatch_event(JobExecutionEvent(EVENT_JOB_MISSED, job.id, "default", at))
+    scheduler._dispatch_event(JobSubmissionEvent(EVENT_JOB_SUBMITTED, job.id, "default", [at]))
+    scheduler._dispatch_event(JobExecutionEvent(EVENT_JOB_EXECUTED, job.id, "default", at))
+    assert c.flush()
+    assert [p["status"] for p in check_ins(recorder)] == ["start", "ok"]
+
+
+def test_apscheduler_each_run_is_a_unit_with_a_fresh_trace() -> None:
+    pytest.importorskip("apscheduler")
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    import tasalio.apscheduler
+
+    c = client(Recorder())
+    traces: list[str | None] = []
+    scheduler = BackgroundScheduler(timezone="UTC")
+    tasalio.apscheduler.setup(scheduler, c)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for _ in range(2):
+        scheduler.add_job(lambda: traces.append(c.get_current_scope().trace_id), "date", run_date=now)  # type: ignore[union-attr]
+    scheduler.start()
+    try:
+        assert wait_for(lambda: len(traces) == 2)
+    finally:
+        scheduler.shutdown(wait=True)
+    assert all(traces) and traces[0] != traces[1]
+
+
+def test_an_eager_celery_task_continues_the_caller_s_trace_and_user() -> None:
+    celery = pytest.importorskip("celery")
+    import tasalio.celery
+
+    recorder = Recorder()
+    c = client(recorder)
+    app = celery.Celery("eager", broker="memory://", backend="cache+memory://")
+    app.conf.task_always_eager = True
+    tasalio.celery.setup(c)
+
+    @app.task(name="jobs.eager")
+    def eager() -> None:
+        raise ValueError("eager failed")
+
+    unit = c._begin({"traceparent": "00-" + "c" * 32 + "-" + "d" * 16 + "-01"}, "GET", 2)
+    c.set_user("u7")
+    eager.delay()
+    unit.finish()
+    assert c.flush()
+    [error] = recorder.items("/v1/errors")
+    assert (error["user_id"], error["trace_id"]) == ("u7", "c" * 32)

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Behaviour
+
+- Spec 1.6.0. `track` stamps the event with the `trace_id` and `span_id` of the unit of work it was made in.
+- Outgoing requests: a `traceparent` the app set is kept, never sent twice; a `baggage` the app set keeps its members and gains the `tasalio.*` ones once; urllib3 HTTPS requests are named `https://`. ASGI joins repeated `baggage` and `cookie` headers.
+- OTLP: a `403` holds logs and spans for an hour instead of stopping them for good.
+- Remote config: each config replaces the last, so a product, `enabled` or a sample rate the server lowered goes back to the code's own value, never above it.
+- OpenTelemetry spans pass `before_send_span` and redaction like the SDK's own.
+- Each APScheduler run is a unit of work with a fresh trace; `serverless` continues the trace, device and session of the event's `traceparent`, `baggage` and cookies.
+- Fixes: the sender thread no longer carries the scope of the request that started it; a worker that drains after every job sends a lone client report at most once a minute; FastAPI's sync exception handlers stay in the thread pool; one exception reaches every client once; exception groups from the `exceptiongroup` backport are followed on 3.10; an APScheduler missed run no longer waits forever; the working directory is read when a frame is made, not at import; exit closes every client within one shutdown deadline; an asyncio task's error is reported in the task's own scope (3.12+); `with_heartbeat` keeps the scope and trace it runs in; an eager Celery task continues its caller's trace and user; the `credential` check passes letters-only `Basic` credentials, and `url_userinfo` covers an empty user and an `@` in the password.
+
 ## 0.3.1
 
 ### Behaviour

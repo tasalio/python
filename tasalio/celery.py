@@ -65,7 +65,9 @@ def _prerun(task_id: str | None = None, task: Any = None, **extra: Any) -> None:
             return
         request = task.request
         queue = (getattr(request, "delivery_info", None) or {}).get("routing_key")
-        unit = client._begin_job({name: _header(request, name) for name in CARRIED}, task.name, "celery", queue)
+        # An eager task is never published, so it takes the trace and identity of the code that called it, which it runs inside.
+        caller = client._carried() if getattr(request, "is_eager", False) else {}
+        unit = client._begin_job({name: _header(request, name) or caller.get(name) for name in CARRIED}, task.name, "celery", queue)
         unit.scope.context["celery"] = {"task": task.name, "id": task_id, "retries": getattr(request, "retries", 0)}
         heartbeat = _header(request, "tasalio_heartbeat")
         heartbeat = heartbeat if isinstance(heartbeat, str) and heartbeat else None

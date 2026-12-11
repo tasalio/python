@@ -79,6 +79,41 @@ async def _httpx_async(httpx: Any, url: str) -> None:
         await http_client.get(url)
 
 
+def test_headers_the_app_set_are_kept_and_baggage_is_merged_once(local_server: Any) -> None:
+    requests = pytest.importorskip("requests")
+    httpx = pytest.importorskip("httpx")
+    base, seen = local_server
+    c = client(Recorder(), trace_propagation_targets=["127.0.0.1"])
+    unit = c._begin({"baggage": "tasalio.device_id=d9"}, "GET", 2)
+    own = {"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01", "Baggage": "vendor=1,tasalio.device_id=old"}
+    requests.get(base + "/a", headers=own)
+    httpx.get(base + "/b", headers=own)
+    unit.finish()
+    for headers in seen:
+        assert headers["traceparent"] == own["traceparent"]
+        assert headers["baggage"] == "vendor=1,tasalio.device_id=d9"
+
+
+def test_an_https_url_through_urllib3_is_named_https() -> None:
+    urllib3 = pytest.importorskip("urllib3")
+    from spec_runner import FakeSocket
+
+    recorder = Recorder()
+    c = client(recorder)
+    unit = c._begin({}, "GET", 2)
+    class Socket(FakeSocket):
+        def settimeout(self, timeout: object) -> None:
+            pass
+
+    connection = urllib3.connection.HTTPSConnection("api.internal")
+    connection.sock = Socket()
+    connection.request("GET", "/x")
+    connection.getresponse().read()
+    unit.finish()
+    assert c.flush()
+    assert [attrs(s)["url.full"] for s in recorder.items("/v1/traces") if s["kind"] == 3] == ["https://api.internal/x"]
+
+
 def test_no_identity_leaves_for_hosts_that_are_not_targets(local_server: Any) -> None:
     base, seen = local_server
     c = client(Recorder())
@@ -714,3 +749,88 @@ def test_a_dead_ingest_costs_one_job_the_wait_and_not_every_job() -> None:
     assert len(tried) == 1, "the hold a failure leaves stands for the jobs that follow"
     assert not c.flush(50) and len(tried) == 2, "a flush the app asks for still tries"
     c.close(50)
+
+
+def test_one_exception_reaches_every_client_once() -> None:
+    first, second = Recorder(), Recorder()
+    a, b = client(first), client(second)
+    error = ValueError("shared")
+    for c in (a, b, a):
+        c.capture_exception(error)
+    assert a.flush() and b.flush()
+    assert len(first.items("/v1/errors")) == len(second.items("/v1/errors")) == 1
+
+
+
+def test_a_sender_started_inside_a_request_carries_no_scope() -> None:
+    c = client(Recorder(), disabled_integrations=["logging", "excepthook", "asyncio", "atexit"])
+    unit = c._begin({}, "GET", 2)
+    c._thread = None
+    c._ensure_sender()
+    unit.finish()
+    assert c._thread is not None and "run" not in vars(c._thread)
+    c.close()
+
+
+def test_tasalio_imports_and_reports_from_a_deleted_working_directory() -> None:
+    result = run_python("""
+        import os, tempfile
+        gone = tempfile.mkdtemp()
+        os.chdir(gone)
+        os.rmdir(gone)
+        from tasalio import _errors
+        try:
+            raise ValueError("x")
+        except ValueError as error:
+            print(_errors.exceptions(error)[0]["type"])
+    """)
+    assert result.returncode == 0 and result.stdout.strip() == "ValueError", result.stderr
+
+
+def test_an_exceptiongroup_backport_group_is_followed() -> None:
+    backport = pytest.importorskip("exceptiongroup")
+    from tasalio import _errors
+
+    group = backport.ExceptionGroup("several", [KeyError("inner")])
+    assert [e["type"] for e in _errors.exceptions(group)] == ["ExceptionGroup", "KeyError"]
+
+
+def test_an_asyncio_task_error_is_reported_in_the_task_s_scope() -> None:
+    import gc
+
+    recorder = Recorder()
+    c = client(recorder, disabled_integrations=["logging", "excepthook", "threading", "atexit"])
+
+    async def fail() -> None:
+        raise ValueError("lost task")
+
+    async def main() -> None:
+        unit = c._begin({}, "GET", 2)
+        c.set_user("u1")
+        task = asyncio.ensure_future(fail())
+        await asyncio.sleep(0)
+        unit.finish()
+        del task
+        gc.collect()
+
+    asyncio.run(main())
+    assert c.flush()
+    assert [(e["exceptions"][0]["value"], e.get("user_id")) for e in recorder.items("/v1/errors")] == [("lost task", "u1")]
+
+
+def test_with_heartbeat_keeps_the_scope_and_trace_it_runs_in() -> None:
+    recorder = Recorder()
+    c = client(recorder, heartbeats=True)
+    unit = c._begin({"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"}, "GET", 2)
+    c.set_user("u1")
+
+    def job() -> None:
+        raise ValueError("job failed")
+
+    with pytest.raises(ValueError):
+        c.with_heartbeat("nightly", job)
+    unit.finish()
+    assert c.flush()
+    [error] = recorder.items("/v1/errors")
+    assert (error["user_id"], error["trace_id"]) == ("u1", "a" * 32)
+    assert {r["body"]["traceId"] for r in recorder.requests if r["path"] == "/v1/check-ins"} == {"a" * 32}
